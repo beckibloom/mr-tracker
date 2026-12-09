@@ -74,6 +74,27 @@ const ReminderRow = ({ reminder, next = false, searchSet = null }) => (
 const refClass = (card) => `copy-ref yourmove-ref${card.refChip ? ` yourmove-ref--${card.refChip.status}` : ''}`;
 const refTitle = (card, title) => (card.refChip ? `${card.refChip.why}. ${title}` : title);
 
+const COLOR_KEY = [
+  { status: 'yours', label: 'Only you can take the next step' },
+  { status: 'feedback', label: 'Feedback an agent should address' },
+  { status: 'chromatic', label: 'Chromatic review waiting' },
+  { status: 'ready', label: 'Ready to merge' },
+  { status: null, label: 'Waiting on someone else' },
+];
+
+const ColorKey = () => (
+  <ul className="yourmove-key" aria-label="Chip colours">
+    {COLOR_KEY.map(({ status, label }) => (
+      <li key={status ?? 'none'} className="yourmove-key-item">
+        <span className={`copy-ref yourmove-key-chip${status ? ` yourmove-ref--${status}` : ''}`} aria-hidden="true">
+          !
+        </span>
+        {label}
+      </li>
+    ))}
+  </ul>
+);
+
 const Row = ({ card, onReveal, extra, reason, onLaunchSkill, searchSet = null }) => (
   <li
     data-card-key={card.key}
@@ -294,6 +315,7 @@ const YourMoveStrip = ({
         </span>
         {getMore}
       </div>
+      <ColorKey />
       {all.length === 0 ? (
         <p className="yourmove-empty">Nothing waiting on you</p>
       ) : (

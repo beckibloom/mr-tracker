@@ -3,7 +3,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 // Quick actions for the Sessions tab: a JSON array, by default in ~/.mr-tracker/launcher.json.
-// Each action: { id, label, prompt, input?: "none" | "text" | "mr", placeholder?, cwd? }.
+// Each action: { id, label, prompt, input?: "none" | "text" | "mr", group?, placeholder?, cwd? }.
 // "{input}" in the prompt is replaced with what the person typed or the MR they picked.
 const FILE = process.env.MRT_LAUNCHER_FILE ?? join(homedir(), '.mr-tracker', 'launcher.json');
 const expand = (p) => (p.startsWith('~/') ? join(homedir(), p.slice(2)) : p);

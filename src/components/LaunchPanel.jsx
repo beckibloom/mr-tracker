@@ -6,13 +6,12 @@ import { track } from '../track.js';
 
 const refOf = (card) => `${card.project.split('/').pop()}!${card.iid}`;
 
-// One quick action: a Start button, plus a text box or MR picker when the prompt needs input.
-const ActionRow = ({ action, onStart }) => {
+// A quick action that needs input: a compact text box or MR picker, then the label as the button.
+const InputAction = ({ action, onStart }) => {
   const [input, setInput] = useState('');
   const [busy, setBusy] = useState(false);
-  const needsInput = action.input !== 'none';
   const start = async () => {
-    if (busy || (needsInput && !input.trim())) return;
+    if (busy || !input.trim()) return;
     setBusy(true);
     try {
       if (await onStart(action.id, input.trim())) setInput('');
@@ -21,32 +20,27 @@ const ActionRow = ({ action, onStart }) => {
     }
   };
   return (
-    <div className="launch-row">
-      <span className="launch-label" title={action.prompt}>
-        {action.label}
-      </span>
-      {needsInput ? (
-        <input
-          className="launch-input"
-          list={action.input === 'mr' ? 'launch-mrs' : undefined}
-          placeholder={action.placeholder ?? (action.input === 'mr' ? 'Pick an MR or type a ticket' : 'Type here')}
-          value={input}
-          disabled={busy}
-          onChange={(e) => setInput(e.target.value)}
-          onKeyDown={(e) => e.key === 'Enter' && start()}
-        />
-      ) : (
-        <span className="launch-input launch-input--none" />
-      )}
+    <span className="launch-field">
+      <input
+        className="launch-input"
+        list={action.input === 'mr' ? 'launch-mrs' : undefined}
+        placeholder={action.placeholder ?? (action.input === 'mr' ? 'MR or ticket' : 'Type here')}
+        aria-label={action.label}
+        value={input}
+        disabled={busy}
+        onChange={(e) => setInput(e.target.value)}
+        onKeyDown={(e) => e.key === 'Enter' && start()}
+      />
       <button
         type="button"
-        className="btn launch-start"
+        className="btn launch-one launch-field-go"
+        title={action.prompt}
         onClick={start}
-        disabled={busy || (needsInput && !input.trim())}
+        disabled={busy || !input.trim()}
       >
-        {busy ? 'Starting…' : 'Start'}
+        {busy ? 'Starting…' : action.label}
       </button>
-    </div>
+    </span>
   );
 };
 
@@ -91,6 +85,20 @@ const OneClick = ({ action, onStart }) => {
   );
 };
 
+// Actions grouped by their `group`, groups and actions in launcher.json order; ungrouped last.
+const groupActions = (actions) => {
+  const groups = new Map();
+  for (const a of actions) {
+    const name = a.group ?? '';
+    if (!groups.has(name)) groups.set(name, []);
+    groups.get(name).push(a);
+  }
+  const ungrouped = groups.get('');
+  groups.delete('');
+  if (ungrouped) groups.set(groups.size ? 'Other' : '', ungrouped);
+  return [...groups];
+};
+
 const LaunchPanel = () => {
   const { allCards, launcherActions, onLaunchAction } = useContext(BoardContext);
   if (!launcherActions?.length) {
@@ -112,20 +120,20 @@ const LaunchPanel = () => {
           </option>
         ))}
       </datalist>
-      {launcherActions.some((a) => a.input === 'none') && (
-        <div className="launch-buttons">
-          {launcherActions
-            .filter((a) => a.input === 'none')
-            .map((a) => (
-              <OneClick key={a.id} action={a} onStart={onLaunchAction} />
-            ))}
+      {groupActions(launcherActions).map(([name, actions]) => (
+        <div className="launch-group" key={name || 'all'}>
+          {name && <span className="launch-group-name">{name}</span>}
+          <div className="launch-buttons">
+            {actions.map((a) =>
+              a.input === 'none' ? (
+                <OneClick key={a.id} action={a} onStart={onLaunchAction} />
+              ) : (
+                <InputAction key={a.id} action={a} onStart={onLaunchAction} />
+              ),
+            )}
+          </div>
         </div>
-      )}
-      {launcherActions
-        .filter((a) => a.input !== 'none')
-        .map((a) => (
-          <ActionRow key={a.id} action={a} onStart={onLaunchAction} />
-        ))}
+      ))}
       <Cheatsheet />
     </section>
   );

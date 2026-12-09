@@ -5,8 +5,7 @@ import ChainsPanel from './components/ChainsPanel.jsx';
 import Column from './components/Column.jsx';
 import LaunchPanel from './components/LaunchPanel.jsx';
 import MergedTray from './components/MergedTray.jsx';
-import PaceBar from './components/PaceBar.jsx';
-import ProgramPanel from './components/ProgramPanel.jsx';
+import GoalsBar from './components/GoalsBar.jsx';
 import ReviewTray from './components/ReviewTray.jsx';
 import SessionsPanel from './components/SessionsPanel.jsx';
 import StagedTray from './components/StagedTray.jsx';
@@ -109,6 +108,22 @@ const App = () => {
     document.addEventListener('click', onClick);
     return () => document.removeEventListener('click', onClick);
   }, [board?.linkBrowser]);
+
+  // Browsers won't follow file:// links from an http page, so the server opens them instead.
+  useEffect(() => {
+    const onClick = (e) => {
+      const a = e.target.closest?.('a[href^="file:"]');
+      if (!a || e.defaultPrevented || e.button !== 0) return;
+      e.preventDefault();
+      fetch('/api/open-file', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: a.href }),
+      });
+    };
+    document.addEventListener('click', onClick);
+    return () => document.removeEventListener('click', onClick);
+  }, []);
 
   const load = useCallback(async () => {
     const res = await fetch('/api/board');
@@ -316,22 +331,24 @@ const App = () => {
   const unblocks = unblockCounts(kanban, linkIndex);
   const cardByKey = new Map(cards.map((c) => [c.key, c]));
 
+  // Cards for a sprint goal come first, goal 1 before goal 2; cards with no goal come last.
+  const byGoal = (a, b) => (a.goal ?? Infinity) - (b.goal ?? Infinity);
   const SORTS = {
-    // Epic cards float to the top of their column; recency breaks ties.
-    epic: (a, b) =>
-      (b.epic ? 1 : 0) - (a.epic ? 1 : 0) || new Date(b.updatedAt) - new Date(a.updatedAt),
+    // Goal order, then recency.
+    goal: (a, b) => byGoal(a, b) || new Date(b.updatedAt) - new Date(a.updatedAt),
     // Oldest MRs (by creation date) float to the top.
     oldest: (a, b) => new Date(a.createdAt) - new Date(b.createdAt),
     newest: (a, b) => new Date(b.createdAt) - new Date(a.createdAt),
-    // Epic cards, then the cards that unblock the most open MRs, then the one idle longest.
+    // Goal order, then the cards that unblock the most open MRs, then the one idle longest.
     unblock: (a, b) =>
-      (b.epic ? 1 : 0) - (a.epic ? 1 : 0) ||
+      byGoal(a, b) ||
       (unblocks.get(b.key) ?? 0) - (unblocks.get(a.key) ?? 0) ||
       new Date(a.updatedAt) - new Date(b.updatedAt),
   };
-  const sortKey = sortBy ?? board.defaultSort ?? 'epic';
+  SORTS.epic = SORTS.goal; // a sort saved before goals replaced the focused epic
+  const sortKey = sortBy ?? board.defaultSort ?? 'goal';
   // Important cards float above everything else in their column, whatever the sort.
-  const bySort = SORTS[sortKey] ?? SORTS.epic;
+  const bySort = SORTS[sortKey] ?? SORTS.goal;
   const sortCards = (a, b) => (b.important ? 1 : 0) - (a.important ? 1 : 0) || bySort(a, b);
   const active = kanban.sort(sortCards);
   const folds = buildFolds(active, linkIndex);
@@ -339,8 +356,6 @@ const App = () => {
   const boardCtx = {
     allCards: cards,
     cardByKey,
-    epicKey: board.epicKey,
-    epicLabel: board.epicLabel,
     linkIndex,
     litSet,
     searchSet,
@@ -450,14 +465,6 @@ const App = () => {
                   Chains{chains.length > 0 && <span className="view-count">{chains.length}</span>}
                 </button>
               )}
-              {board.program && (
-                <button
-                  className={`view-btn${view === 'program' ? ' view-btn--active' : ''}`}
-                  onClick={() => showView('program')}
-                >
-                  {board.epicLabel || 'Program'}
-                </button>
-              )}
               {!hidden.has('time') && (
                 <button
                   className={`view-btn${view === 'time' ? ' view-btn--active' : ''}`}
@@ -469,6 +476,18 @@ const App = () => {
             </nav>
           </div>
           <div className="topbar-status">
+            {view === 'dashboard' && !hidden.has('search') && (
+              <SearchBox
+                query={query}
+                onChange={searchFor}
+                hits={dashboardHits}
+                elsewhere={{
+                  count: (searchHits?.length ?? 0) - (dashboardHits?.length ?? 0),
+                  label: 'MRs',
+                  onShow: () => showView('board'),
+                }}
+              />
+            )}
             {board.lastError && <span className="sync-error">⚠ {board.lastError}</span>}
             <span
               className="sync-meta"
@@ -494,20 +513,6 @@ const App = () => {
             </button>
           </div>
         </div>
-        {view === 'dashboard' && !hidden.has('search') && (
-          <div className="topbar-tools">
-            <SearchBox
-              query={query}
-              onChange={searchFor}
-              hits={dashboardHits}
-              elsewhere={{
-                count: (searchHits?.length ?? 0) - (dashboardHits?.length ?? 0),
-                label: 'MRs',
-                onShow: () => showView('board'),
-              }}
-            />
-          </div>
-        )}
         {view === 'board' && ['search', 'sort', 'yourmove'].some((f) => !hidden.has(f)) && (
           <div className="topbar-tools">
             {!hidden.has('search') && <SearchBox query={query} onChange={searchFor} hits={searchHits} />}
@@ -518,8 +523,8 @@ const App = () => {
                     track('sort');
                     setSortBy(e.target.value);
                   }}>
-                  <option value="epic">Epic first</option>
-                  <option value="unblock">Epic, then unblocks most</option>
+                  <option value="goal">Goal first</option>
+                  <option value="unblock">Goal, then unblocks most</option>
                   <option value="newest">Newest first</option>
                   <option value="oldest">Oldest first</option>
                 </select>
@@ -543,9 +548,9 @@ const App = () => {
       </header>
       {view === 'dashboard' && (
         <div className="dashboard">
-          {board.pace && (
+          {board.goals && (
             <div className="dash-banner">
-              <PaceBar onOpenProgram={board.program ? () => showView('program') : null} />
+              <GoalsBar onReveal={reveal} />
             </div>
           )}
           {!hidden.has('yourmove') && (
@@ -556,7 +561,6 @@ const App = () => {
                 onReveal={reveal}
                 requestReviews={requestReviews}
                 getMore={getMore}
-                reminders={board.reminders ?? []}
                 onHandoff={setHandoff}
                 onLaunchSkill={(key, prompt) => {
                   track('yourmove:skill');
@@ -621,7 +625,6 @@ const App = () => {
       )}
       {(view === 'time' || timeVisited) && <TimePanel active={view === 'time'} />}
       {view === 'chains' && <ChainsPanel cards={cards} index={linkIndex} chains={chains} />}
-      {view === 'program' && <ProgramPanel cardByKey={cardByKey} />}
       {view === 'sessions' && (
         <div className="sessions-view">
           <SessionsPanel onOpen={openClaude} />

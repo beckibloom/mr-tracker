@@ -1,7 +1,7 @@
 import express from 'express';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -28,8 +28,7 @@ import {
 import { addWorklog, getLoggedTime, hasJiraWrite } from './jira.mjs';
 import { buildPrompt, loadActions, loadCheatsheet } from './launcher.mjs';
 import { REVIEW_NOTES_DIR } from './review-notes.mjs';
-import { getPace, PACE_ENABLED } from './pace.mjs';
-import { activeReminders, buildProgram, loadProgram } from './program.mjs';
+import { GOALS_ENABLED, getGoals, goalIndexNow, goalTitlesNow } from './goals.mjs';
 import { record, report } from './usage.mjs';
 
 // MRT_LINK_BROWSER="Google Chrome" opens the board's links in that app (useful when the board runs
@@ -48,8 +47,8 @@ import { loadState, saveState } from './store.mjs';
 import { buildTimeReport } from './time-signals.mjs';
 
 const PORT = Number(process.env.MRT_PORT ?? 4178);
-// The board's sort until you pick one: epic, unblock, newest or oldest.
-const DEFAULT_SORT = process.env.MRT_DEFAULT_SORT || 'epic';
+// The board's sort until you pick one: goal, unblock, newest or oldest.
+const DEFAULT_SORT = process.env.MRT_DEFAULT_SORT || 'goal';
 // MRT_PROJECT_ABBR=my-frontend=FE,design-system=DS  (short names on link chips)
 const PROJECT_ABBR = Object.fromEntries(
   (process.env.MRT_PROJECT_ABBR ?? '')
@@ -73,6 +72,8 @@ state.links ??= [];
 state.dismissed ??= {};
 state.claudeSessions ??= {};
 state.handoffs ??= {};
+// Owner decisions an agent recorded per MR (POST /api/decision): they put the MR in Your move.
+state.decisions ??= {};
 state.launcherSessions ??= [];
 state.pendingLaunches ??= [];
 state.since ??= {};
@@ -107,6 +108,7 @@ async function sync() {
     }
     clearStaleImportant(cards);
     clearStaleHandoffs(cards);
+    clearClosedDecisions(cards);
     state.links = state.links.filter((l) => cards[l.from] && cards[l.to]);
     for (const key of Object.keys(state.claudeSessions)) {
       if (!cards[key]) delete state.claudeSessions[key];
@@ -213,6 +215,13 @@ function clearStaleImportant(cards) {
     const now = importantSnapshot(card);
     if (!flag.snapshot) flag.snapshot = now;
     else if (Object.keys(now).some((k) => flag.snapshot[k] !== now[k])) delete state.important[key];
+  }
+}
+
+/** Drop owner decisions whose MR merged or closed. Open ones stay until an agent clears them. */
+function clearClosedDecisions(cards) {
+  for (const key of Object.keys(state.decisions)) {
+    if (cards[key]?.state !== 'opened') delete state.decisions[key];
   }
 }
 
@@ -338,19 +347,52 @@ function withinPollWindow() {
   return hour >= POLL_START && hour < POLL_END;
 }
 
+/** The sprint goal an MR serves: the first of its Jira keys that a goal claims. */
+function goalOf(card, index) {
+  for (const key of card.jiraKeys ?? []) if (index.has(key)) return index.get(key);
+  return null;
+}
+
+const TURNS = ['you', 'agent', 'reviewer', 'ci', 'author', 'blocked'];
+
+/** A goal's open MRs, counted by whose move each waits on, and the one next move for it. */
+function withMrs(goal, index) {
+  const cards = Object.values(state.cards).filter((c) => c.state === 'opened' && goalOf(c, index) === goal.n);
+  const waiting = Object.fromEntries(TURNS.map((t) => [t, 0]));
+  const yours = [];
+  for (const card of cards) {
+    const column = columnOf(card);
+    const t = whoseTurn(card, column, { decision: state.decisions[card.key] });
+    if (t.turn in waiting) waiting[t.turn]++;
+    if (t.turn === 'you') yours.push({ key: card.key, ref: `!${card.iid}`, url: card.webUrl, text: t.turnReason });
+  }
+  const held = goal.heldTickets?.[0];
+  const next = yours[0]
+    ? { ...yours[0], kind: 'you' }
+    : held
+      ? { key: held.key, ref: held.key, url: held.url, text: `unblock: ${held.summary}`, kind: 'held' }
+      : goal.nextTodo
+        ? { key: goal.nextTodo.key, ref: goal.nextTodo.key, url: goal.nextTodo.url, text: `start: ${goal.nextTodo.summary}`, kind: 'todo' }
+        : null;
+  return { ...goal, openMrs: cards.length, waiting, yourMoves: yours, next };
+}
+
 const app = express();
 app.use(express.json());
 
 app.get('/api/board', (_req, res) => {
   adoptPending();
+  const goalIndex = HIDDEN.includes('goals') ? new Map() : goalIndexNow();
+  const goalTitles = goalTitlesNow();
   const cards = Object.values(state.cards).map((card) => {
     const column = columnOf(card);
     const session = withStatus(state.claudeSessions[card.key]);
     return {
       ...card,
       column,
-      ...withHandoff(card, whoseTurn(card, column), session),
-      refChip: refChip(card, state.important[card.key]),
+      ...withHandoff(card, whoseTurn(card, column, { decision: state.decisions[card.key] }), session),
+      refChip: refChip(card, state.important[card.key], state.decisions[card.key]),
+      decision: state.decisions[card.key] ?? null,
       columnSince: state.since[card.key]?.column === column ? state.since[card.key].at : null,
       overridden: Boolean(state.overrides[card.key]),
       note: state.notes[card.key] ?? '',
@@ -358,6 +400,8 @@ app.get('/api/board', (_req, res) => {
       importantInfo: importantInfo(card.key),
       suggestions: suggestionsFor(card),
       claudeSession: session,
+      goal: goalOf(card, goalIndex),
+      goalTitle: goalTitles.get(goalOf(card, goalIndex)) ?? null,
     };
   });
   res.json({
@@ -370,38 +414,24 @@ app.get('/api/board', (_req, res) => {
     syncing,
     pollWindowActive: withinPollWindow(),
     projectAbbr: PROJECT_ABBR,
-    epicKey: process.env.FOCUSED_EPIC_KEY ?? '',
-    epicLabel: process.env.FOCUSED_EPIC_LABEL || 'FOCUS',
     hidden: HIDDEN,
     reviewTray: REVIEW_TRAY,
     reviewNotes: Boolean(REVIEW_NOTES_DIR),
     defaultSort: DEFAULT_SORT,
     linkBrowser: Boolean(LINK_BROWSER),
     laneRiskMax: LANE_RISK_MAX,
-    reminders: HIDDEN.includes('program') ? [] : activeReminders(undefined, state.cards),
     staged: state.staged,
-    pace: PACE_ENABLED && !HIDDEN.includes('pace'),
-    program: Boolean(loadProgram()) && !HIDDEN.includes('program'),
+    goals: GOALS_ENABLED && !HIDDEN.includes('goals'),
   });
 });
 
-// Migration pace (README "Pace header"). ?fresh=1 fetches and recounts now.
-app.get('/api/pace', async (req, res) => {
+// Sprint goals (README "Goals strip"). ?fresh=1 re-reads Jira now.
+app.get('/api/goals', async (req, res) => {
   try {
-    res.json(await getPace({ fresh: req.query.fresh === '1' }));
-  } catch (err) {
-    res.status(500).json({ enabled: true, error: String(err.message ?? err) });
-  }
-});
-
-// The program tab: families, gap queue, reminders (README "Program tab").
-app.get('/api/program', async (_req, res) => {
-  try {
-    const pace = PACE_ENABLED ? await getPace().catch(() => null) : null;
-    // With a focused epic, only its cards join families; without one, every card can.
-    const epicKey = process.env.FOCUSED_EPIC_KEY ?? '';
-    const cards = Object.values(state.cards).filter((c) => !epicKey || c.epic);
-    res.json({ ...(await buildProgram(cards, pace)), pace });
+    const data = await getGoals({ fresh: req.query.fresh === '1' });
+    if (!data) return res.json({ enabled: false });
+    const { index, ...rest } = data;
+    res.json({ enabled: true, ...rest, goals: rest.goals.map((g) => withMrs(g, index)) });
   } catch (err) {
     res.status(500).json({ enabled: true, error: String(err.message ?? err) });
   }
@@ -471,6 +501,26 @@ app.post('/api/open-url', (req, res) => {
   );
 });
 
+// Browsers refuse file:// links on an http page, so the board asks the server to open local
+// files: in VS Code with MRT_OPEN_IN=vscode, otherwise in the file's default app.
+app.post('/api/open-file', (req, res) => {
+  let path;
+  try {
+    const url = new URL(String(req.body?.url ?? ''));
+    if (url.protocol !== 'file:') throw new Error('not file:');
+    path = fileURLToPath(url);
+  } catch {
+    return res.status(400).json({ error: 'Not a file:// URL.' });
+  }
+  if (!existsSync(path) || !statSync(path).isFile()) {
+    return res.status(404).json({ error: `No such file: ${path}` });
+  }
+  const args = OPEN_IN === 'vscode' ? [`vscode://file${encodeURI(path)}`] : [path];
+  execFile('open', args, (err) =>
+    err ? res.status(500).json({ error: err.message }) : res.json({ ok: true }),
+  );
+});
+
 app.post('/api/usage', (req, res) => {
   res.json({ ok: record(String(req.body?.feature ?? '')) });
 });
@@ -528,6 +578,28 @@ app.post('/api/handoff', (req, res) => {
   };
   saveState(state);
   res.json({ ok: true, handoff: true });
+});
+
+// Body: { key, decision, by? }. `decision` is the owner decision, one line ("Keep the old
+// colors, or replace them with tokens?"); an empty or missing one clears it. Uncapped, unlike ‼.
+app.post('/api/decision', (req, res) => {
+  const { key } = req.body ?? {};
+  const card = state.cards[key];
+  if (!card) return res.status(404).json({ error: `Unknown card ${key}` });
+  const text = String(req.body?.decision ?? '').trim().slice(0, 300);
+  if (!text) {
+    delete state.decisions[key];
+    saveState(state);
+    return res.json({ ok: true, decision: null });
+  }
+  if (card.state !== 'opened') return res.status(400).json({ error: 'Only open MRs can carry a decision.' });
+  state.decisions[key] = {
+    text,
+    by: String(req.body.by ?? '').trim().slice(0, 60) || null,
+    at: new Date().toISOString(),
+  };
+  saveState(state);
+  res.json({ ok: true, decision: state.decisions[key] });
 });
 
 // Body: { key, important, reason?, by?, replace? }. Flagging a fourth MR answers 409 with the
@@ -631,7 +703,11 @@ function cardBrief(card, userPrompt) {
     const l = card.lane;
     lines.push(
       `- Review lane: ${l.lane}${l.files != null ? `, ${l.files} files` : ''}` +
-        (l.risk ? `, risk ${l.risk.score} (auto-approve at ≤ ${LANE_RISK_MAX})` : '') +
+        (l.reviewPlan && l.risk
+          ? `, merge risk ${l.risk.verdict} (${l.autoMergeEligible ? 'auto-merge eligible' : 'manual merge'}; the review bot approves on a clean review)`
+          : l.risk?.score != null
+            ? `, risk ${l.risk.score} (auto-approve at ≤ ${LANE_RISK_MAX})`
+            : '') +
         (l.humanPaths?.length ? `, human-only paths: ${l.humanPaths.join(', ')}` : '') +
         (l.warn ? ` — ${l.warn}` : ''),
     );
@@ -693,7 +769,10 @@ app.post('/api/claude/launch', (req, res) => {
 
 // VS Code mode: open a tab with the prompt filled in. The session id exists only once the person
 // presses Enter, so remember the launch and adopt the session when its transcript appears.
-function openPending({ key = null, cwd, brief, prompt }) {
+function openPending({ key = null, cwd, brief: rawBrief, prompt }) {
+  // The VS Code extension asks for confirmation before filling in a link prompt that starts with
+  // "/", so send a slash command as plain text; Claude still runs the named skill.
+  const brief = rawBrief.trimStart().startsWith('/') ? `Run ${rawBrief.trimStart()}` : rawBrief;
   try {
     openPromptInVSCode(brief);
   } catch (err) {

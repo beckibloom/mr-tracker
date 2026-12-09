@@ -1,4 +1,4 @@
-// The first slash command a next step names ("run /mr-review, then approve…" → "mr-review").
+// The first slash command a next step names ("run /review-mr, then approve…" → "review-mr").
 const SKILL_RE = /(?:^|[\s(])\/([a-z][a-z0-9-]*(?::[a-z0-9-]+)?)\b/;
 export const skillIn = (...texts) => texts.map((t) => t && SKILL_RE.exec(t)?.[1]).find(Boolean) ?? null;
 

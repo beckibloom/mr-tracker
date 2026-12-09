@@ -15,8 +15,9 @@ export function classify(card, { reviewTray = false } = {}) {
     if (card.pipeline.color === 'running') return 'merge-train'; // merge pipeline still running
     return 'merged';
   }
-  // A review author's MR waiting on you lives only in the Your review tray.
-  if (reviewTray && card.yourReview) return 'review';
+  // Someone else's MR you review lives only in the Your review tray. A review author's (an agent's)
+  // MR is yours to track, so it moves through the columns like your own.
+  if (reviewTray && card.yourReview && !card.yourReview.byReviewAuthor) return 'review';
   // Auto-merge armed before approval is still waiting on humans, not on the train.
   if (card.inMergeTrain && card.approvalsMet) return 'merge-train';
   if (card.draft) return 'draft';
@@ -27,7 +28,8 @@ export function classify(card, { reviewTray = false } = {}) {
   const pipelinePassing = card.pipeline.color === 'green' || card.pipeline.color === 'yellow';
   // Not shareable while it can't merge: conflicts, or an MR it waits on is still open.
   const blocked = card.hasConflicts || (card.openBlockers?.length ?? 0) > 0;
-  if (card.agentReview.reviewed && card.agentReview.clean && pipelinePassing && !blocked) {
+  // Same bar as a review request: a clean agent review on the head, a passing pipeline, no blocker.
+  if (card.agentReview.reviewed && agentReviewClean(card) && pipelinePassing && !blocked) {
     return 'ready-human';
   }
   return 'agent-iteration';
@@ -38,7 +40,7 @@ const BY_AGENT = '';
 
 const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
 
-// "!972" for a blocker in the card's own project, "camp-design-system!972" for another one.
+// "!972" for a blocker in the card's own project, "design-system!972" for another one.
 const blockerRef = (card, key) => {
   const [project, iid] = key.split('!');
   return project === card.project ? `!${iid}` : `${project.split('/').pop()}!${iid}`;
@@ -76,15 +78,17 @@ function agentWaitReason(card) {
  * Whose move an open card waits on, for the Your move strip and the card's turn label. First
  * match wins; `turnReason` is set only for `you`.
  *
- *   you       merge failed · a review-tray MR needs you · re-approval needed · approved but not
- *             in the merge train · unresolved human threads on your own MR · Ready to share
+ *   you       merge failed · an owner decision · a review author's MR the review bot won't approve · someone
+ *             else's MR waiting on your review · a Chromatic review · approved but not in the
+ *             merge train
  *   author    someone else's review-tray MR that doesn't need you right now
  *   blocked   merge conflicts, or an open blocker (board link or GitLab dependency)
  *   ci        pipeline running, or in the merge train
- *   reviewer  Waiting for approval
- *   agent     Agent iteration, Draft, and anything else
+ *   reviewer  Waiting for approval, or for the review bot to approve
+ *   agent     Agent iteration, Draft, threads to answer, review requests and re-asks, and
+ *             anything else
  *
- * Two agent turns carry an `agentReason`, since an agent (tend) acts on them without asking: a
+ * Two agent turns carry an `agentReason`, since an agent acts on them without asking: a
  * red pipeline whose only failures are known flakes (retry), and an approved MR the merge train
  * dropped (retry the flake, then re-add).
  *
@@ -105,6 +109,29 @@ export const chromaticStep = (chromatic) =>
 // main moved (the other checks below stand in until GitLab settles).
 const MERGE_STATUS_OK = new Set(['mergeable', 'checking', 'unchecked', 'approvals_syncing', 'preparing']);
 
+// How long a `safe` risk verdict waits for the review bot's approval before the approval falls to you.
+const BOT_APPROVAL_GRACE_MS = 2 * 60 * 60 * 1000;
+
+/**
+ * Whether the review bot is still expected to approve a review author's MR on its own.
+ * Score-based repos: not scored yet, or scored `safe` within the grace period. Review-plan repos
+ * (`mode=new`): not reviewed yet, or a head review with no critical or major finding within the
+ * grace period, whatever the risk verdict (that only decides auto-merge). Otherwise the assigning
+ * engineer (you) approves it.
+ */
+export function botWillApprove(card, now = Date.now()) {
+  const risk = card.lane?.risk;
+  if (card.lane?.reviewPlan) {
+    const review = card.agentReview;
+    if (!review?.reviewed || !review.onHead) return true;
+    if (review.blockingCount == null || review.blockingCount > 0) return false;
+    return now - Date.parse(review.at) < BOT_APPROVAL_GRACE_MS;
+  }
+  if (!risk) return true;
+  if (risk.verdict !== 'safe') return false;
+  return now - Date.parse(risk.at) < BOT_APPROVAL_GRACE_MS;
+}
+
 /**
  * Our saved review of the head says approve on a review author's MR: it already weighed the
  * agent review's recommendations, so they no longer count as feedback. Issues still do.
@@ -112,10 +139,14 @@ const MERGE_STATUS_OK = new Set(['mergeable', 'checking', 'unchecked', 'approval
 const reviewWeighedRecommendations = (card) =>
   Boolean(card.yourReview?.byReviewAuthor && card.yourReview.noteVerdict === 'approve');
 
-/** The agent review of the head is clean, or only has recommendations our approve weighed. */
+/**
+ * The agent review of the head is clean, tend answered every finding on the MR (`weighed`: each
+ * fixed or declined with evidence in the review note's thread), or it has only recommendations
+ * our approve weighed.
+ */
 function agentReviewClean(card) {
   const r = card.agentReview;
-  if (r?.clean) return true;
+  if (r?.clean || (r?.weighed && r.onHead)) return true;
   return Boolean(
     reviewWeighedRecommendations(card) && r?.onHead && r.issueCount === 0 && r.verdict?.startsWith('APPROVE'),
   );
@@ -144,7 +175,12 @@ export function mergeReady(card) {
   if (card.hasConflicts || (card.openBlockers?.length ?? 0) > 0) return false;
   if (review) {
     if (review.noteVerdict !== 'approve' && !review.approved && !card.approvalsMet) return false;
-    if (card.lane?.secondHuman && !review.othersApproved) return false;
+    // The review bot will approve it itself: the merge isn't the only step left yet.
+    if (!card.approvalsMet && !review.approved && botWillApprove(card)) return false;
+    // GitLab won't take your approval (your commits are on it): a second person approves first.
+    if (!card.approvalsMet && card.youCanApprove === false) return false;
+    // Your approval leaves a code-owner rule unmet: an owner approves first.
+    if (!card.approvalsMet && card.yourApprovalSuffices === false) return false;
   } else if (!card.approvalsMet) {
     return false;
   }
@@ -162,7 +198,7 @@ export function mergeReady(card) {
 export function unaddressedFeedback(card) {
   const out = [];
   const r = card.agentReview ?? {};
-  if (r.reviewed && r.onHead) {
+  if (r.reviewed && r.onHead && !r.weighed) {
     if (r.issueCount > 0) out.push(`agent: ${plural(r.issueCount, 'issue')}`);
     if (r.recommendationCount > 0 && !reviewWeighedRecommendations(card)) {
       out.push(`agent: ${plural(r.recommendationCount, 'recommendation')}`);
@@ -176,31 +212,29 @@ export function unaddressedFeedback(card) {
   else if (review?.feedbackAt) out.push('our comments wait on the author');
   if (card.unresolvedHumanThreads > 0) out.push(plural(card.unresolvedHumanThreads, 'unresolved thread'));
   if (card.mergeStatus === 'requested_changes') out.push('a reviewer requested changes');
-  else if (card.mergeStatus === 'discussions_not_resolved' && !(card.unresolvedHumanThreads > 0)) {
+  // GitLab also counts the Chromatic triage bot's thread; that one is a Chromatic step, not feedback.
+  else if (
+    card.mergeStatus === 'discussions_not_resolved' &&
+    !(card.unresolvedHumanThreads > 0) &&
+    (card.unresolvedThreads ?? 1) > 0
+  ) {
     out.push('unresolved threads');
   }
   return out;
 }
 
 /**
- * Steps only you can take, short of merging, as short phrases, empty when there are none: a
- * thread someone besides you and the author started on an MR you merge (an agent can't answer
- * for you), someone else's MR waiting on your review, an approval to re-ask for, and a step an
- * agent flagged ‼ with a reason (`important`, the server's flag for this card).
+ * Steps only you can take, short of merging, as short phrases, empty when there are none: an
+ * owner decision an agent recorded (`decision`), someone else's MR waiting on your review, and
+ * a step an agent flagged ‼ with a reason (`important`, the server's flag for this card).
+ * Answering threads and re-asking approvers are tend's (it replies as you, credited to Claude),
+ * so they count as feedback, not asks.
  */
-export function yourAsks(card, important = null) {
+export function yourAsks(card, important = null, decision = null) {
   const out = [];
   const review = card.yourReview;
-  const youMerge = !review || review.byReviewAuthor;
-  const starters = youMerge ? (card.otherThreadStarters ?? []) : [];
-  if (starters.length > 0) {
-    const who = [...new Set(starters)].map((u) => `@${u}`).join(', ');
-    out.push(`answer ${plural(starters.length, 'thread')} from ${who}`);
-  }
+  if (decision?.text) out.push(`decide: ${decision.text}`);
   if (review?.needsYou && !review.byReviewAuthor) out.push(`review @${review.author}'s MR`);
-  if (!card.approvalsMet && card.reapprovalFrom?.length > 0) {
-    out.push(`ask ${card.reapprovalFrom.map((u) => `@${u}`).join(', ')} to re-approve`);
-  }
   if (important?.reason && !mergeReady(card)) out.push(important.reason);
   return out;
 }
@@ -211,10 +245,12 @@ export function yourAsks(card, important = null) {
  * `chromatic` (blue) while a Chromatic check waits for a person, `ready` (green) when only the
  * merge is left (mergeReady), otherwise none. `why` is the chip's tooltip.
  */
-export function refChip(card, important = null) {
+export function refChip(card, important = null, decision = null) {
   if (card.state !== 'opened') return null;
-  const asks = yourAsks(card, important);
+  const asks = yourAsks(card, important, decision);
   if (asks.length > 0) return { status: 'yours', why: `Yours: ${asks.join('; ')}` };
+  // A hold you set waits on someone else, whatever else is pending.
+  if (card.holds?.length > 0) return null;
   const feedback = unaddressedFeedback(card);
   if (feedback.length > 0) return { status: 'feedback', why: `Unaddressed feedback: ${feedback.join(', ')}` };
   if (card.chromatic) return { status: 'chromatic', why: `Chromatic review needed: ${card.chromatic.checks.map((c) => c.name).join(', ')}` };
@@ -222,29 +258,67 @@ export function refChip(card, important = null) {
   return null;
 }
 
-export function whoseTurn(card, column = card.autoColumn) {
+/**
+ * Your move holds only what needs a person: an owner decision, a Chromatic review, an approval
+ * the review bot can't give, a review of someone else's MR, and the merge. Everything else waits
+ * on an agent: answering threads, requesting and re-asking reviews, fixes, and asking the review
+ * author for changes on its own MRs. `decision` is an owner decision an agent recorded for this MR.
+ */
+export function whoseTurn(card, column = card.autoColumn, { decision = null } = {}) {
   const you = (turnReason) => ({ turn: 'you', turnReason, agentReason: null, waitReason: null });
   const wait = (turn, waitReason) => ({ turn, turnReason: null, agentReason: null, waitReason });
   const agent = (agentReason) => ({ turn: 'agent', turnReason: null, agentReason, waitReason: agentReason });
   if (column === 'merge-failed') return you('fix the failed merge pipeline');
   if (card.state !== 'opened') return { turn: null, turnReason: null, agentReason: null, waitReason: null };
-  if (card.yourReview?.needsYou) {
-    const author = card.yourReview.author;
-    // A path or risk rule wants another reviewer besides you (see README "Second human").
-    const also = card.lane?.secondHuman ? ', and ask a second reviewer' : '';
-    // Chromatic holds the merge, so it comes first; a change request makes a new build anyway.
-    const chromaticFirst = card.chromatic ? `${chromaticStep(card.chromatic)}, then ` : '';
-    if (card.yourReview.noteVerdict === 'approve') {
-      return you(`our review says approve: ${chromaticFirst}approve ${author}'s MR${also}`);
+  if (decision?.text) return you(`decide: ${decision.text}`);
+  // Your own hold thread ("Wait for design sign-off…"): someone else moves first.
+  if (card.holds?.length > 0) return wait('blocked', `held: ${card.holds[0].text}`);
+  // Chromatic holds the merge, so it comes first; a change request makes a new build anyway.
+  const chromaticFirst = card.chromatic ? `${chromaticStep(card.chromatic)}, then ` : '';
+  const review = card.yourReview;
+  // A review author's MR: the review bot approves the low-risk ones itself, you approve the rest,
+  // and an agent runs our review and sends the author every change. Once approved, the merge below.
+  if (review?.byReviewAuthor && !card.draft && !card.approvalsMet && !review.approved) {
+    const author = review.author;
+    if (review.noteVerdict === 'request-changes' || review.feedbackAt) {
+      return wait('agent', `our review asks for changes: ask @${author} for them`);
     }
-    if (card.yourReview.noteVerdict === 'request-changes') {
-      return you(
-        card.yourReview.byReviewAuthor
-          ? `our review asks for changes: ask @${author} for them`
-          : `our review asks for changes: post its comments for @${author}`,
-      );
+    if (botWillApprove(card)) {
+      if (card.chromatic) return you(chromaticStep(card.chromatic));
+      if (!card.agentReview?.reviewed) {
+        return wait('agent', 'no agent review yet: ask the review bot for one');
+      }
+      return wait('reviewer', 'wait for the review bot to approve');
     }
-    return you(`review, then ${chromaticFirst}approve ${author}'s MR${also}`);
+    if (review.noteVerdict !== 'approve') return wait('agent', 'review it');
+    if (card.youCanApprove === false) {
+      if (card.chromatic) return you(chromaticStep(card.chromatic));
+      const why = "GitLab won't take your approval (your commits)";
+      if (card.reapprovalFrom?.length > 0) {
+        return wait('agent', `${why}: ask ${card.reapprovalFrom.map((u) => `@${u}`).join(', ')} to re-approve`);
+      }
+      return wait('reviewer', `${why}: wait for a second approver`);
+    }
+    if (card.yourApprovalSuffices === false) {
+      if (card.chromatic) return you(chromaticStep(card.chromatic));
+      const why = "your approval doesn't cover its code-owner rules";
+      if (column === 'ready-human') {
+        return wait('agent', `${why}: request a code owner's review`);
+      }
+      return wait('reviewer', `${why}: wait for a code owner`);
+    }
+    return you(`the review bot won't approve: ${chromaticFirst}approve @${author}'s MR`);
+  }
+  // Someone else's MR waiting on your review.
+  if (review?.needsYou && !review.byReviewAuthor) {
+    const author = review.author;
+    if (review.noteVerdict === 'approve') {
+      return you(`our review says approve: ${chromaticFirst}approve ${author}'s MR`);
+    }
+    if (review.noteVerdict === 'request-changes') {
+      return you(`our review asks for changes: post its comments for @${author}`);
+    }
+    return you(`review, then ${chromaticFirst}approve ${author}'s MR`);
   }
   // Your comments are out on someone else's MR: the author pushes or replies next.
   if (card.yourReview?.feedbackAt && !card.draft) {
@@ -263,19 +337,19 @@ export function whoseTurn(card, column = card.autoColumn) {
     return wait('blocked', blockedReason(card));
   }
   if (!card.approvalsMet && card.reapprovalFrom?.length > 0) {
-    return you(`ask ${card.reapprovalFrom.map((u) => `@${u}`).join(', ')} to re-approve`);
+    return wait('agent', `ask ${card.reapprovalFrom.map((u) => `@${u}`).join(', ')} to re-approve`);
   }
   const flakeOnly = card.pipeline?.color === 'red' && card.failedJobs?.allFlaky;
   if (card.approvalsMet && !card.inMergeTrain && card.trainDrop) {
     return agent(flakeOnly ? `retry ${card.failedJobs.names.join(', ')}, re-add to train` : 'train drop: retry, re-add');
   }
-  if (card.approvalsMet && !card.inMergeTrain) return you('merge or add to train');
+  // A Draft can't merge, even with an approval from before it went back to Draft.
+  if (card.approvalsMet && !card.inMergeTrain && !card.draft) return you('merge or add to train');
   if (flakeOnly) return agent(`retry ${card.failedJobs.names.join(', ')} (known flake)`);
   if (!card.yourReview && card.unresolvedHumanThreads > 0) {
-    const n = card.unresolvedHumanThreads;
-    return you(`answer ${n} thread${n === 1 ? '' : 's'}`);
+    return wait('agent', `answer ${plural(card.unresolvedHumanThreads, 'thread')}`);
   }
-  if (column === 'ready-human') return you('request review');
+  if (column === 'ready-human') return wait('agent', 'request review');
   if (column === 'merge-train') return wait('ci', 'wait for the merge train');
   if (card.pipeline?.color === 'running') return wait('ci', 'wait for the pipeline');
   if (column === 'waiting-approval') return wait('reviewer', 'wait for approval');

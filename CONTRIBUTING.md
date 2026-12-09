@@ -60,7 +60,7 @@ These are the lines I won't move in this copy; a fork is the place to cross them
   nothing to GitLab. The only writes anywhere are Jira worklogs from the Time tab, and
   only after an explicit Confirm click. Keep any new write behind the same kind of step.
 - **Works with one variable.** `GITLAB_TOKEN` alone must give a working board. Jira, the
-  focused epic and the Time tab stay optional.
+  Goals strip and the Time tab stay optional.
 - **No accounts, no server state shared between people.** One user, one `state.json`.
 - **Nothing organisation-specific in code.** Hostnames, bot names, epic keys, labels and
   project abbreviations are all `.env` settings with neutral defaults.
@@ -75,7 +75,8 @@ These are the lines I won't move in this copy; a fork is the place to cross them
 | `server/gitlab.mjs`              | GitLab API calls; turns MRs into cards (pipeline health, AI review, human threads, mentions)    |
 | `server/classify.mjs`            | Column list, the classification order, and whose turn each card is                             |
 | `server/review-notes.mjs`        | Finds your saved `mr-review-<iid>-<sha8>.md` files for the Your review tray                     |
-| `server/jira.mjs`                | Jira links, epic membership, worklog writes                                                    |
+| `server/jira.mjs`                | Jira links, issue search, the sprint field, worklog writes                                     |
+| `server/goals.mjs`               | Reads the goals file and computes each goal's progress and status from your Jira sprint        |
 | `server/claude.mjs`              | Launch, focus and list Claude Code sessions in Terminal.app                                    |
 | `server/time-signals.mjs`        | Time tab signals: local git, Claude Code sessions, GitLab events                               |
 | `server/store.mjs`               | Load/save `data/state.json`                                                                    |
@@ -83,6 +84,7 @@ These are the lines I won't move in this copy; a fork is the place to cross them
 | `src/components/Card.jsx`        | The card: header, chips, link chips and picker, suggestions, note                              |
 | `src/components/ChainsPanel.jsx` | The Chains tab                                                                                 |
 | `src/components/YourMoveStrip.jsx` | The Your move strip above the columns                                                        |
+| `src/components/GoalsBar.jsx`    | The Goals strip on the Dashboard                                                               |
 | `src/fold.js`                    | Pure helpers: folding blocked cards under their blocker, unblock counts for the sort           |
 | `src/components/ReviewTray.jsx`  | The Your review tray: MRs you review, red dot while any needs you                             |
 | `src/components/SessionsPanel.jsx`| The Sessions tab                                                                               |

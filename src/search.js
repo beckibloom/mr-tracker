@@ -1,6 +1,6 @@
 import { shortRef } from './links.js';
 
-// "905", "!905", "DS!905" or "camp-design-system!905" match by MR number; anything else matches
+// "905", "!905", "DS!905" or "design-system!905" match by MR number; anything else matches
 // the title or the Jira key. Returns the matching card keys, or null for an empty query.
 export function matchCards(cards, query) {
   const q = query.trim().toLowerCase();

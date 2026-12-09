@@ -46,11 +46,16 @@ const laneChip = (card, laneRiskMax) => {
   const l = card.lane;
   if (!l || card.postMerge) return null;
   const parts = [LANE_TEXT[l.lane] ?? l.lane];
-  if (l.risk && !l.warn?.startsWith('risk')) parts.push(`risk ${l.risk.score}`);
+  if (l.reviewPlan && l.risk) parts.push(l.autoMergeEligible ? 'auto-merge ok' : 'manual merge');
+  else if (l.risk?.score != null && !l.warn?.startsWith('risk')) parts.push(`risk ${l.risk.score}`);
   else if (l.files != null) parts.push(`${l.files} file${l.files === 1 ? '' : 's'}`);
   const tone = l.warn ? 'warn' : l.lane === 'auto' && l.autoApprovable ? 'good' : 'muted';
   const title = [
-    l.lane === 'auto'
+    l.reviewPlan && l.lane === 'auto'
+      ? "Review plan: the review bot approves it once its code review finds no critical or major issue, at any size."
+      : l.reviewPlan && l.lane === 'human'
+        ? 'Touches second-human paths: a person approves it besides the review bot.'
+        : l.lane === 'auto'
       ? l.predicted
         ? `Predicted auto lane: ${l.files} files and no human-only paths, so the review bot can approve it alone if it scores ≤ ${laneRiskMax}.`
         : `The review bot scored it ≤ ${laneRiskMax}, so its approval alone can merge it.`
@@ -58,7 +63,13 @@ const laneChip = (card, laneRiskMax) => {
         ? 'Built by a review author; your approval is its only review.'
         : 'Needs a person to approve.',
     l.files != null ? `${l.files} files changed.` : null,
-    l.risk ? `Risk ${l.risk.score}${l.risk.threshold ? ` (threshold ${l.risk.threshold})` : ''}, ${l.risk.verdict}.` : 'No risk score yet.',
+    l.reviewPlan
+      ? l.risk
+        ? `Merge risk: ${l.risk.verdict} (${l.autoMergeEligible ? 'eligible for auto-merge' : 'requires manual merge'}).`
+        : 'No merge risk assessment yet.'
+      : l.risk
+        ? `Risk ${l.risk.score}${l.risk.threshold ? ` (threshold ${l.risk.threshold})` : ''}, ${l.risk.verdict}.`
+        : 'No risk score yet.',
     l.humanPaths?.length ? `Human-only paths: ${l.humanPaths.join(', ')}` : null,
   ]
     .filter(Boolean)
@@ -188,10 +199,17 @@ const NoteEditor = ({ initial, onSave, onDone }) => {
   );
 };
 
-// Slack review request: ":merge-request: [:camping:] <title sans prefix> <url>"
-const TITLE_PREFIX_RE = /^(?:Draft:\s*)?(?:[a-z]+(?:\([^)]*\))?!?:\s*|[A-Z][A-Z0-9]+-\d+:\s*)?/;
+// Slack review request: ":merge-request: [:camping:] <title> <url>". The commit type goes but
+// the scope stays as a lead-in, so sibling MRs with the same subject stay distinguishable.
+const slackTitle = (raw) => {
+  const t = raw.replace(/^(?:Draft:\s*)+/, '');
+  const scoped = t.match(/^[a-z]+\(([^)]+)\)!?:\s*(.*)$/);
+  const s = scoped ? `${scoped[1]}: ${scoped[2]}` : t.replace(/^[a-z]+!?:\s*/, '');
+  const keyed = s.match(/^([A-Z][A-Z0-9]+-\d+):\s*(.*)$/);
+  return (keyed ? `${keyed[2].charAt(0).toLowerCase()}${keyed[2].slice(1)} (${keyed[1]})` : s).trim();
+};
 const reviewRequestText = (card) => {
-  const title = card.title.replace(TITLE_PREFIX_RE, '').trim();
+  const title = slackTitle(card.title);
   const camp = card.project.includes('camp') ? ':camping: ' : '';
   return `:merge-request: ${camp}${title} ${card.webUrl}`;
 };
@@ -561,8 +579,6 @@ const Card = ({ card, onClearOverride, onSaveNote }) => {
     litSet,
     searchSet,
     onHover,
-    epicKey,
-    epicLabel,
     onLaunchClaude,
     onOpenClaude,
     launcherActions = [],
@@ -580,7 +596,7 @@ const Card = ({ card, onClearOverride, onSaveNote }) => {
   const save = (note) => onSaveNote(card.key, note);
 
   const classes = ['card'];
-  if (card.epic) classes.push('card--epic');
+  if (card.goal != null) classes.push('card--epic');
   if (card.important) classes.push('card--important');
   if (signals.status) classes.push(`card--${signals.status}`);
   if (signals.heat) classes.push(`card--heat-${signals.heat}`);
@@ -602,9 +618,9 @@ const Card = ({ card, onClearOverride, onSaveNote }) => {
       onMouseEnter={() => onHover(card.key)}
       onMouseLeave={() => onHover(null)}
     >
-      {card.epic && (
-        <span className="epic-badge" title={epicKey}>
-          {epicLabel}
+      {card.goal != null && (
+        <span className="epic-badge" title={card.goalTitle ? `Goal ${card.goal}: ${card.goalTitle}` : `Goal ${card.goal}`}>
+          GOAL {card.goal}
         </span>
       )}
       <div className="card-head">

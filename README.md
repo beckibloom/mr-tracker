@@ -30,13 +30,15 @@ things follow from that, and both matter if your setup differs:
 - **Whose MRs show up.** By default the board lists MRs *authored* by the token's user
   (GitLab's `created_by_me`). Remote agents author MRs under their own account, so with
   the default scope those MRs never appear. They are usually *assigned* to the person who
-  asked for them, so set `MRT_MR_SCOPE=assigned_to_me` (or `both`) to see them. An agent
-  MR with no assignee is invisible to the board either way; add yourself as assignee in
-  GitLab and it shows up on the next sync.
+  asked for them, so set `MRT_MR_SCOPE=assigned_to_me` (or `both`) to see them. When an agent
+  skips the assignee, the board still finds its MR two ways: the title or branch names a Jira
+  ticket assigned to you (needs `JIRA_EMAIL` and `JIRA_API_TOKEN`), or a card on the board has it
+  as a GitLab merge request dependency. Any other agent MR with no assignee stays invisible; add
+  yourself as assignee in GitLab and it shows up on the next sync.
 - **MRs you review.** Anyone else's MR where you are a reviewer sits in the **Your review**
   tray. If an agent account opens MRs that you approve yourself, name it in
-  `MRT_REVIEW_AUTHORS`: its MRs where you are assignee or reviewer leave the columns for the
-  same tray. See "Your review tray" below.
+  `MRT_REVIEW_AUTHORS`: its MRs where you are assignee or reviewer stay in the columns like your
+  own, carrying their review state. See "Your review tray" below.
 - **Where the Time tab looks.** It reads Claude Code session logs and git history on this
   machine to propose Jira worklogs. If your agents run remotely, the board still works
   (it only talks to GitLab), but the Time tab will see nothing. That could be adapted to
@@ -53,9 +55,9 @@ Cards are classified on each sync, in this order:
 | Merge train            | Auto-merge set and approvals met, or merged with the merge pipeline still running |
 | Draft                  | MR is marked draft                                                                |
 | Approved               | All approval requirements met (unresolved threads don't block this)               |
-| Waiting for approval   | Reviewers assigned (non-bot), or auto-merge set but not yet approved; or dragged  |
-| Ready to share         | Latest AI review clean + approve, pipeline passing, no conflicts, no open blockers|
-| Agent iteration        | Everything else: no AI review yet, or the review raised any issue                 |
+| Waiting for approval   | GitLab reviewers assigned (non-bot), or auto-merge set but not yet approved; or drag a card here after sharing it |
+| Ready to share         | Latest agent review on the head is approve with nothing left, pipeline passing, no conflicts, no open blockers|
+| Agent iteration        | Everything else: no agent review yet, or the review raised any issue              |
 
 A blocker is an unmerged MR the card waits on: a board `blocked by` link or a GitLab
 "Merge request dependency". When both MRs are on the board, a GitLab dependency acts like a
@@ -93,26 +95,51 @@ else still says what has to happen: "merge !972 first", "rebase to clear merge c
 "fix 1 issue from the agent review", "wait for the first agent review", "finish the Draft,
 then mark it ready", "wait for the merge train". The turn label's tooltip shows it.
 
-A Your review MR's reason follows your saved review (see Your review tray): "our review says
-approve", "our review asks for changes", or "review, then approve" when there is none for the
-head. When Chromatic holds the pipeline, its step comes before the approval:
+Your move holds only steps that need a person: an owner decision, a Chromatic review, an approval
+the review bot won't give, a review of someone else's MR, and the merge. Answering threads,
+requesting reviews and re-asking approvers are `agent` turns, since an agent can do them.
+
+A review author's MR waits on the review bot while the bot is still expected to approve it
+(`botWillApprove` in `server/classify.mjs`: no risk verdict yet, or `safe` for under two hours).
+If the bot hasn't reviewed it at all, the step reads "no agent review yet: ask the review bot for
+one". Once the approvals meet GitLab's rules, the next step is "merge or add to train". When the
+bot won't approve (any other verdict, or a `safe` one with no approval after two hours) and your
+saved review says approve, it says "the review bot won't approve: approve @author's MR". Your
+review asking for changes, or no review for the head, is an `agent` turn. When GitLab won't take
+your approval (`user_can_approve` is false, as when the MR carries commits under your email), it
+waits on someone else: an agent re-asks whoever's approval a push reset, or else it waits for a
+second approver. When GitLab would take your approval but it wouldn't meet the approval rules (a
+code-owner rule you aren't on; read from the MR's approval state), the step is "request a code
+owner's review" on a Ready to share card and "wait for a code owner" once it's shared.
+
+Your own hold thread keeps an MR out of Your move: an unresolved thread you started that opens
+with "Wait…" or "Hold…" ("Wait for design sign-off on the quick filters"). The card waits as
+`blocked: held: <the thread's first line>` and its ref goes uncolored, even with a Chromatic
+review pending. Resolve the thread once its condition is met, and the card moves on. A Draft never
+reads "merge or add to train", even when an approval from before it went back to Draft still
+counts.
+
+An agent records an owner decision with `POST /api/decision` and
+`{ key, decision: "<one line>", by }`; the card then reads "decide: …" in Your move until the agent
+clears it (`decision: ""`) or the MR closes. Unlike ‼, decisions are uncapped.
+
+Someone else's MR in Your review follows your saved review: "our review says approve", "our review
+asks for changes: post its comments", or "review, then approve" when there is none for the head.
+When Chromatic holds the pipeline, its step comes before the approval:
 "our review says approve: in Chromatic, accept or deny the snapshot changes (UI Tests), then
 approve". A change request skips it, since the fix starts a new build.
 
 The **Your move** strip above the columns answers "what next", top to bottom:
 
-1. **Next:** the soonest reminder from the program file (see Program tab), with its due date.
-2. Other reminders due within two days.
-3. Every `you` card as one compact row: ref, title and what to do ("ask @x to re-approve",
+1. Every `you` card as one compact row: ref, title and what to do ("ask @x to re-approve",
    "merge or add to train", "answer 2 threads"). ‼ cards come first, then the one idle longest.
    Several Ready to share cards collapse into one row, `N ready to share with no reviewer, oldest
    2d`, which also offers a `request-reviews` quick action when you define one (see Claude
    sessions).
-4. ‼ cards whose move is someone else's, with who holds it and the flag's reason, or the
+2. ‼ cards whose move is someone else's, with who holds it and the flag's reason, or the
    turn's next step when the flag has none ("blocked: merge !972 first"). A ‼ never
    leaves the strip just because it waits on a person or CI.
-5. `N with an agent ▸`: moves handed to an agent (below), collapsed.
-6. Later reminders.
+3. `N with an agent ▸`: moves handed to an agent (below), collapsed.
 
 When a row's next step names a slash command (a ‼ reason such as "run /my-review, then
 approve"), the row gets a button for it: `/my-review` starts a Claude session for that MR with
@@ -125,24 +152,29 @@ to do the strip says "Nothing waiting on you".
 Each MR's ref is coloured by where it stands (`refChip` in `server/classify.mjs`), first match
 wins; hover it for the reasons:
 
-- **Red:** a step only you can take, short of merging: a thread on an MR you merge that someone
-  besides you and the author started, someone else's MR waiting on your review, an approval to
-  re-ask for, or a step an agent flagged ‼ with a reason (until the MR is ready to merge).
+- **Red:** a step only you can take, short of merging: an owner decision, someone else's MR
+  waiting on your review, or a step an agent flagged ‼ with a reason (until the MR is ready to
+  merge).
 - **Yellow:** feedback nobody has addressed yet. That is the agent review of the head commit
   (issues, recommendations, or a verdict short of approve), our own review (a saved review of the
   head asking for changes, or comments posted with no push or reply since), or people's threads
   (unresolved, or a reviewer's "request changes"). An agent review of an older commit doesn't
   count: the push may have addressed it. On a review author's MR whose saved review of the head
   says approve, the agent review's recommendations don't count: our review already weighed them.
-- **Blue:** a Chromatic check waits for a person.
+  Neither do its issues once tend has answered every finding in the review note's thread with
+  a `<!-- WEIGHED sha=<head> -->` marker (each one fixed or declined with evidence).
+- **Blue:** a Chromatic check waits for a person, including while other CI jobs still run when
+  the Chromatic triage bot's thread on the MR says the build has visual changes. That thread
+  doesn't count as feedback.
 - **Green:** ready to merge, with only the merge left (on a review author's MR, approve and
   merge). It counts only MRs you merge, your own and review authors', and needs all of: open,
   not Draft and not in the train; pipeline passed (warnings allowed); agent review clean on the
   head (recommendations our approve weighed are fine); no conflicts or open blocker; approved
   (on your own MR, GitLab's approval rules met; on a review author's MR, our saved review of the
   head says approve or you approved, plus another person's approval, not a bot's, when it needs
-  a second human); and GitLab's merge status `mergeable` or still checking (`not_approved` is
-  fine on a review author's MR, since the missing approval is yours).
+  a second human; and never when GitLab won't take your approval); and GitLab's merge status
+  `mergeable` or still checking (`not_approved` is fine on a review author's MR, since the
+  missing approval is yours).
 
 Each card shows its turn as a small label next to its ref. **Dim others** in the top bar fades
 every card whose turn isn't yours; click it again to turn dimming off. `MRT_HIDE=yourmove`
@@ -163,56 +195,54 @@ Agents and scripts can park a card themselves before they start:
 
 ## Dashboard
 
-The first tab is home: the velocity banner (see Pace header) on top, then the Your move strip,
+The first tab is home: the Goals strip (see Goals strip) on top, then the Your move strip,
 the Your review tray and the To-do list as open sections, the Staged tray while anything is
 staged, and Quick actions last (see Claude sessions). Clicking a ref in Your move opens the MRs
 tab on that card. The MRs tab is the kanban alone, with the merged tray under it. The Dashboard
 tab's count is the number of MRs waiting on you.
 
-## Pace header
+## Goals strip
 
-For a long migration (removing a package scope from a monorepo, say), set `MRT_PACE_REPO` to a
-local checkout and `MRT_PACE_SCOPE` to the scope, and the Dashboard's banner counts the files
-on the main branch that still import it and compares the weekly removal rate with a target
-(`MRT_PACE_TARGET`, default 50):
+Set `MRT_GOALS_FILE` to a markdown file of short goal statements, and the Dashboard's banner shows
+your current Jira sprint as those goals, in priority order. You write the goals; the board works
+out their progress from Jira, so nothing in the strip is typed by hand.
 
+```markdown
+# Sprint goals
+
+Status: confirmed 2026-12-08
+
+## 1. Finish the legacy UI migration
+- scope: epic WEB-100
+- scope: label legacy-ui-migration
+- done when: no legacy-ui package left in the app
+- ready: yes
+
+## 2. Checkout errors are visible in one dashboard
+- scope: keys WEB-210, WEB-214
 ```
-TODAY 12 / 10 · THIS WEEK 102 / 50 · LEFT ON MAIN 777 · 4-WEEK AVERAGE 32/wk · TO FINISH MAR 12 10/day · AT THIS RATE Jan 21, 2027 · daily bars
-```
 
-- **Left:** files on `MRT_PACE_REF` (default `origin/main`) with the scope in a module-reference
-  position (`from '…'`, `import '…'`, `import('…')`, `require('…')`), in `.ts .tsx .js .jsx .mjs
-  .cjs` files, skipping `MRT_PACE_EXCLUDE` paths. A file counts once however many packages it
-  imports. `MRT_PACE_SPLIT` paths are counted and also shown on their own.
-- **Targets:** with `MRT_PACE_GOAL_DATE` set, the daily target is the files left at the start of
-  today ÷ the working days to the goal, today included, so it rises when a day falls short and
-  falls when one runs ahead; the weekly target is that times this week's working days.
-  `MRT_PACE_DAILY_TARGET` and `MRT_PACE_TARGET` override them; without a goal the defaults are 50 a
-  week and a fifth of that a day.
-- **Today and the colour:** files removed since midnight against the daily target. The banner's colour follows today,
-  pro-rated over working hours (`MRT_PACE_WORK_HOURS`, default `9-17`): green once today reaches
-  the daily target, orange while it is at or above the share expected by now, red when it is
-  behind ("N behind: expect M by now"), grey on weekends. Merges land in batches, so a morning
-  often reads red until the train delivers.
-- **This week:** files removed since Monday against the weekly target, with met, on track or
-  behind (pro-rated over the week's working days).
-- **4-wk avg:** the mean number of files removed per week over the last four whole weeks, Monday to
-  Monday. "Removed" is a set difference (files counted last Monday and not this Monday), so code
-  moved in from elsewhere doesn't hide a week's progress.
-- **Bars:** files removed each of the last ten working days, the dashed line at the daily
-  target; the hollow bar is today. Friday runs to Monday midnight, so weekend merges count for
-  Friday. Days over three times the target are clipped.
-- **To finish / at this rate:** both run on working days, skipping weekends and
-  `MRT_PACE_HOLIDAYS`. "To finish" is files left ÷ working days to `MRT_PACE_GOAL_DATE` (what's
-  left of today counts), as files a day; orange when the daily average is below it. "At this
-  rate" is the date the mean of the last ten working days (today included) reaches zero.
+- **Scope** maps a goal to Jira: `epic KEY` or `parent KEY` (the ticket and its children),
+  `label NAME`, `keys KEY, KEY`, or `jql <JQL>`. Give several `scope` lines and any match counts.
+  A ticket joins the first goal it matches; a sub-task follows its parent.
+- **Progress** counts your tickets in the open sprint (`assignee = currentUser() AND sprint in
+  openSprints()`): sub-tasks, and tickets without sub-tasks in the sprint. Canceled tickets don't
+  count. The bar shows done in green and in review in blue.
+- **Status:** `done` when every ticket is; `blocked` when every open ticket is on hold or blocked;
+  `at risk` when any is, or when the share done trails the share of the sprint gone by more than a
+  quarter; `on track` otherwise.
+- **MRs:** an MR joins a goal through the Jira keys in its title, branch or description. Each row
+  counts the goal's open MRs by whose move they wait on (see Your move), and the card carries a
+  `GOAL n` badge and border. "Goal first" sorts by goal order.
+- **Next** is the goal's first MR waiting on you; failing that, its first ticket on hold; failing
+  that, its first ticket not started. Clicking an MR ref opens it on the MRs tab.
+- **No goal** lists open sprint tickets that match no goal, so you can give them one or move them out.
+- The header shows the sprint's name, its last day and the workdays left (weekends and
+  `MRT_HOLIDAYS` skipped). A `Status:` line containing "draft" shows a reminder to confirm the goals.
 
-Hovering or focusing a tile opens a card that explains its number in plain words, with the
-live values filled in, for readers who don't know how the count works. The "Left on main" card
-also shows `MRT_PACE_ABOUT`, a sentence or two on what the count is for.
-
-The server fetches the ref and recounts every 15 minutes; **Recount** does it now. `GET /api/pace`
-returns the same numbers for scripts.
+`GET /api/goals` returns the same view (`?fresh=1` re-reads Jira); results are cached for ten
+minutes or until the file changes. The strip needs `JIRA_EMAIL` and `JIRA_API_TOKEN`.
+`MRT_HIDE=goals` hides it.
 
 ## Review lanes
 
@@ -229,6 +259,13 @@ The risk score is the newest `AI_RISK_VERDICT … score=N` marker in a bot's not
 say how to make an MR cheaper to review: `9 files · split to ≤ 7?` when it nearly fits, and
 `risk 52 · split?` (or `· needs a person` for one or two files) when it fits by size but scored
 too high. `MRT_HIDE=lanes` hides the chips.
+
+Projects on a review plan (`MRT_REVIEW_PLAN_PROJECTS`, or any MR whose trailer reads
+`AI_RISK_VERDICT verdict=… mode=new`) work differently. The review bot approves once its code review finds
+no critical or major issue, at any size, so there is no score and no split warning. The lane is
+`auto` unless the MR touches a second-human path (see "Second human"), and the chip shows the
+merge risk instead: `auto lane · auto-merge ok` (verdict `safe`) or `auto lane · manual merge`
+(`human-review`).
 
 ## Waits, Chromatic and CI noise
 
@@ -250,82 +287,6 @@ too high. `MRT_HIDE=lanes` hides the chips.
 
 `MRT_HIDE=aging` hides the age and Chromatic chips.
 
-## Program tab
-
-`MRT_PROGRAM_FILE` names a JSON file you keep by hand with the plan of a migration. The tab,
-labelled `FOCUSED_EPIC_LABEL`, shows:
-
-- **Gap queue:** tickets that gate families, most files first, with live Jira status, days since
-  the ticket last changed (red past `gapIdleDays`), and which of four hand-off conditions for an
-  agent are missing: open sprint, To Do, assigned to you, `MRT_AI_READY_LABEL` plus a
-  `MRT_REPO_LABEL_PREFIX` label.
-- **Families:** files left per family (from the pace census), files removed in four weeks, the
-  family's MRs on the board with their lane, merges in the last week, owner, forecast date (and
-  the date with a faster lane), and its gate. `serial` flags an ungated family with files left and
-  at most one MR open. Packages no family lists show as one extra row, "Not in the plan".
-
-The file's `reminders` feed the Your move strip. A reminder with `mr` (a card key) is done once
-that MR merges; one with `done: true` is hidden. `GET /api/program` returns the whole view.
-
-```json
-{
-  "title": "Remove legacy-ui",
-  "updated": "2026-11-09",
-  "gapIdleDays": 7,
-  "projects": ["group/web-app"],
-  "families": [
-    {
-      "id": "tooltip",
-      "name": "tooltip",
-      "packages": ["legacy-ui-tooltip"],
-      "match": "tooltip",
-      "tickets": ["WEB-120"],
-      "mrs": ["group/web-app!412"],
-      "owner": "A",
-      "forecast": "2026-12-04",
-      "withLane": "2026-11-20",
-      "gate": "ready",
-      "note": "Then one lint-ban MR."
-    }
-  ],
-  "gaps": [{ "key": "UI-31", "files": 41, "family": "dropdown", "note": "async search" }],
-  "reminders": [{ "text": "Design decisions", "due": "2026-11-20", "unblocks": 137, "link": "…", "mr": null }]
-}
-```
-
-A card joins the family whose `mrs` or `tickets` list it; failing that, the first family (in
-order) whose `match` (a case-insensitive regex over title and branch) hits. With a focused epic, only the epic's cards
-join; `projects` limits them to the migrated repos. `MRT_HIDE=program` hides the tab and the
-reminders.
-
-### Jira as the source of truth
-
-Add `jira` to the file and the tab reads families and gaps from Jira instead of the file:
-
-```json
-{
-  "jira": { "families": "^(\\[[A-Z]+\\]\\s*)?(Wave( umbrella)?|Stretch):", "blockLink": "Blocks" },
-  "families": [
-    { "jira": "WEB-200", "packages": ["legacy-ui-modal"], "match": "\\bmodal\\b", "forecast": "2027-01-15" },
-    { "id": "config-only", "name": "Config only", "packages": ["legacy-ui-tokens"], "done": true }
-  ],
-  "gaps": [{ "key": "WEB-31", "files": 12, "note": "dismiss API" }]
-}
-```
-
-- **Families** are the focused epic's open tickets whose summary matches `jira.families`, plus
-  every ticket a family entry names in `jira` (any status, any parent). Each row takes its
-  status, owner (assignee), forecast (due date), areas (sub-tasks) and gate from Jira, and links
-  the ticket.
-- **Gaps** are the open tickets linked as blocking (`blockLink`, default `Blocks`) a family
-  ticket or a ticket in its `tickets`. A gap that blocks two families names both.
-- **The file adds only what Jira doesn't hold:** a family entry's `packages`, `match`, `mrs`,
-  extra `tickets`, `name`, `note` and `withLane`, and a `forecast` used until the ticket has a due
-  date (shown in italics). A `gaps` entry adds `files` and `note` to a gap Jira found. Entries
-  without `jira` stay as file-only rows.
-
-Jira results are cached for five minutes. If Jira fails, the tab shows the file's rows with no
-gaps and says so.
 
 ## Staged tray
 
@@ -381,12 +342,11 @@ waiting on Sam's review                    your note
   state or pipeline colour changes, since the step it asked for has happened or the situation
   moved. A fourth flag through the API answers `409` with the current three, unless the body
   names one in `replace`.
-- MRs in the epic you're most focused on get a purple border and a `FOCUS` badge (see
-  `FOCUSED_EPIC_KEY`; `FOCUSED_EPIC_LABEL` changes the badge text).
+- MRs for a sprint goal get a purple border and a `GOAL n` badge (see Goals strip).
 
 **Find an MR**: the search box in the top bar (press `/` to focus it) highlights matching cards
 and dims the rest. Type an MR number (`905`), a project-qualified ref (`DS!905`,
-`camp-design-system!905`), or words from the title or Jira key. Enter jumps to the next match;
+`design-system!905`), or words from the title or Jira key. Enter jumps to the next match;
 Escape clears.
 
 ## Dependencies between MRs
@@ -430,24 +390,28 @@ first, with its project, first prompt (your typed prompt and the MR ref for boar
 ones) and a busy/idle badge for background jobs. Clicking a row opens it in Terminal the
 same way: attach if it's a background job, resume otherwise.
 
-**Quick actions** are the Dashboard's last section: one row per saved prompt, each with a
-**Start** button that launches the session and opens it in Terminal. A row whose prompt needs
-input gets a text box, or an MR picker that searches your open cards. Picking a card's MR starts
-the session in that MR's checkout with the card brief, like the card's own Claude button. The same
-MR actions appear as one-click chips under a card's Claude prompt. Define the actions in a JSON
-file (`MRT_LAUNCHER_FILE`, default `~/.mr-tracker/launcher.json`); `{input}` in a prompt is
-replaced with what you typed or picked:
+**Quick actions** are the Dashboard's last section: one button per saved prompt, sorted into
+labeled rows by `group`. Clicking a button launches the session and opens it in Terminal. A
+prompt that needs input gets a small text box in front of its button, or an MR picker that
+searches your open cards; press Enter or click the button. Picking a card's MR starts the session
+in that MR's checkout with the card brief, like the card's own Claude button. The same MR actions
+appear as one-click chips under a card's Claude prompt, so keep their labels short. Hovering a
+button shows its full prompt. Define the actions in a JSON file (`MRT_LAUNCHER_FILE`, default
+`~/.mr-tracker/launcher.json`); `{input}` in a prompt is replaced with what you typed or picked:
 
 ```json
 [
-  { "id": "next", "label": "What's next on my board", "prompt": "What should I work on next?", "input": "none" },
-  { "id": "review", "label": "Address review", "prompt": "Address the latest review findings on {input}", "input": "mr" },
-  { "id": "new", "label": "Start new work", "prompt": "Plan this: {input}", "input": "text", "placeholder": "Describe the idea" }
+  { "id": "review", "group": "Review", "label": "Review", "prompt": "Address the latest review findings on {input}", "input": "mr" },
+  { "id": "next", "group": "Plan", "label": "Next up", "prompt": "What should I work on next?", "input": "none" },
+  { "id": "new", "group": "Plan", "label": "New work", "prompt": "Plan this: {input}", "input": "text", "placeholder": "Idea" }
 ]
 ```
 
 `input` is `none`, `text` or `mr`; `cwd` (optional, `~` allowed) sets where the session starts,
-falling back to `MRT_LAUNCHER_CWD`, then your home directory.
+falling back to `MRT_LAUNCHER_CWD`, then your home directory. Groups and the buttons in them keep
+the file's order, so list the ones you use most first; actions without a `group` go in a last
+row, labeled "Other" when other groups exist. The usage counts (`/api/usage`, `launch:<id>`) show
+which actions you use most.
 
 An action with id `request-reviews` also appears as a button under the Ready to share header and
 on the Your move strip's ready-to-share row, labelled with its prompt. An action with id
@@ -482,16 +446,16 @@ Reading and writing worklogs need `JIRA_EMAIL` + `JIRA_API_TOKEN`.
 
 ## Your review tray
 
-The **Your review** tray under the board holds every open MR you review, so nothing shows twice:
+The **Your review** tray holds anyone else's open MR where you are a reviewer. Add yourself as
+reviewer in GitLab and it appears on the next sync. Once you approve its head, the next step is
+the author's, so it leaves Your move until they push again.
 
-- **Anyone else's MR where you are a reviewer.** Add yourself as reviewer in GitLab and it
-  appears on the next sync. Once you approve its head, the next step is the author's, so it
-  leaves Your move until they push again.
-- **A review author's MR where you are the assignee or a reviewer.** Some agents build MRs that
-  you then approve and merge yourself, so your approval is the only review they get. List those
-  authors in `MRT_REVIEW_AUTHORS` (comma-separated; empty by default).
+A review author's MR (an agent account in `MRT_REVIEW_AUTHORS` that builds MRs for you) where you
+are the assignee or a reviewer is not in the tray: it moves through the kanban columns like your
+own MRs, since you track and merge it. It still carries its review state (your saved review, the
+review bot's approval) on the card and in Your move.
 
-Your own MRs are unaffected, and the tray finds these MRs whatever `MRT_MR_SCOPE` says.
+The tray finds these MRs whatever `MRT_MR_SCOPE` says.
 
 Each row shows the pipeline dot, the ref and title (both link to the MR), Draft or ready, how
 long it has waited on you (since its newest push or un-drafting), its file count, the
@@ -520,10 +484,9 @@ MRs back in the columns and drops everyone else's.
 
 ### Second human
 
-Some teams let you approve an agent's MR alone unless it touches code that needs a second
-person. Describe those rules and a `second human` chip marks the tray rows they catch; its
-tooltip names each rule and the paths that matched it, and Your move says to ask a second
-reviewer as well. All three rules are off by default:
+Some teams want a second person on an agent's MR that touches sensitive code. Describe those
+rules and a `second human` chip marks the MRs they catch, as information; its tooltip names each
+rule and the paths that matched it. All three rules are off by default:
 
 - **Paths** in `MRT_SECOND_REVIEW_PATHS`: CODEOWNERS-style globs, each optionally scoped as
   `group/project:glob`, e.g. `src/shared/**,web/app:config/**`.
@@ -542,7 +505,7 @@ actions, the cheat sheet) in `data/usage.json`, which never leaves your machine.
 spot what you never touch.
 
 Hide a feature without removing it by listing it in `MRT_HIDE` (comma-separated) and restarting:
-`sessions`, `chains`, `time`, `program` (tabs), `pace` (header), `search`, `sort`, `yourmove`
+`sessions`, `chains`, `time` (tabs), `goals` (Goals strip), `search`, `sort`, `yourmove`
 (strip, turn labels, Dim others), `todos`, `merged`, `review`, `staged` (trays), `actions`
 (Quick actions), the chips `lanes` and `aging`, and the card tools `important`, `review-request`,
 `claude`, `links`, `notes`.
@@ -585,41 +548,32 @@ The rest:
 | `MRT_TIMEZONE`, `MRT_POLL_HOURS`                              | system, `9-17`       | When the 5-minute poller runs. Refresh works any time.                                                 |
 | `MRT_PROJECT_ABBR`                                            | initials             | Short project names on link chips, e.g. `my-frontend=FE,design-system=DS`.                             |
 | `JIRA_BASE_URL`                                               | —                    | Enables Jira links on cards.                                                                           |
-| `JIRA_EMAIL`, `JIRA_API_TOKEN`                                | —                    | Adds worklog writes, ticket summaries and live epic membership.                                        |
-| `FOCUSED_EPIC_KEY`, `FOCUSED_EPIC_LABEL`, `FOCUSED_EPIC_BRANCH_PATTERNS`, `FOCUSED_EPIC_LABELS` | — | Highlight the epic you're most focused on: members by Jira parent (needs credentials), branch regex, or labels. The label is the badge text (default `FOCUS`). An empty key disables it. |
+| `JIRA_EMAIL`, `JIRA_API_TOKEN`                                | —                    | Adds the Goals strip, worklog writes and ticket summaries.                                             |
+| `MRT_GOALS_FILE`, `MRT_HOLIDAYS`                              | —                    | Your sprint goals file (see Goals strip), and comma-separated `YYYY-MM-DD` days off its workday count skips. No file turns the strip off. |
 | `MRT_CLAUDE_ARGS` | — | Extra `claude` flags for sessions started from a card, e.g. `--model fable --permission-mode auto`. Otherwise sessions use your `~/.claude/settings.json` defaults. |
 | `MRT_LAUNCHER_FILE` | `~/.mr-tracker/launcher.json` | Quick actions for the Dashboard and card chips (see Claude sessions). |
 | `MRT_LAUNCHER_CWD` | home directory | Where quick actions start when they set no `cwd` and no MR was picked. |
 | `MRT_CHEATSHEET_FILE` | — | A text or Markdown file shown, collapsed, under the quick actions (a personal cheat sheet, notes on background jobs). |
 | `MRT_OPEN_IN` | `terminal` | `vscode` opens sessions in a Claude Code tab in VS Code. New sessions (card prompts, quick actions) open a tab with the prompt filled in; press Enter to start, and the tracker links the session to its card once it appears. A background job that is still running opens in Terminal, since only a terminal can attach to it. |
 | `MRT_LINK_BROWSER` | — | A macOS app name, e.g. `"Google Chrome"`. Links on the board (MRs, Jira, pipelines) open in that app, which helps when the board runs inside VS Code's browser. |
-| `MRT_REVIEW_AUTHORS` | — | Comma-separated authors (usually an agent account) whose MRs you approve and merge yourself; their MRs assigned to you or awaiting your review go to the Your review tray. Other people's MRs where you are a reviewer go there either way. |
-| `MRT_REVIEW_NOTES_DIR` | — | Where you save your own reviews as `mr-review-<iid>-<sha8>.md`, at any depth. Set it to show the "our review" chip in the Your review tray. |
+| `MRT_REVIEW_AUTHORS` | — | Comma-separated authors (usually an agent account) whose MRs you approve and merge yourself; they move through the columns with their review state. Other people's MRs where you are a reviewer go to the Your review tray. |
+| `MRT_REVIEW_NOTES_DIR` | — | Where you save your own reviews as `mr-review-<iid>-<sha8>.md`, at any depth. Set it to show the "our review" chip. |
 | `MRT_SECOND_REVIEW_PATHS` | — | Globs (CODEOWNERS syntax, optional `group/project:` scope) that put a `second human` chip on a review author's MR. |
 | `MRT_SECOND_REVIEW_CODEOWNERS` | — | `group/project:Section` pairs: that project's CODEOWNERS section adds its paths. |
 | `MRT_SECOND_REVIEW_HISTORY_HEADING` | — | Heading of a risk note's list of historically risky files, which also need a second human. |
-| `MRT_DEFAULT_SORT` | `epic` | The sort until you pick one in the top bar: `epic`, `unblock` (‼, then the focused epic, then cards that unblock the most open MRs, then idle longest), `newest` or `oldest`. |
+| `MRT_DEFAULT_SORT` | `goal` | The sort until you pick one in the top bar: `goal`, `unblock` (‼, then goal order, then cards that unblock the most open MRs, then idle longest), `newest` or `oldest`. |
 | `MRT_HIDE` | — | Comma-separated features to hide, e.g. `chains,time,todos` (see Feature usage and hiding). |
-| `MRT_PACE_REPO`, `MRT_PACE_SCOPE` | — | Local checkout and package scope the pace header counts. Both are needed; either empty turns it off. |
-| `MRT_PACE_REF`, `MRT_PACE_EXCLUDE` | `origin/main`, — | Ref counted; comma-separated path prefixes skipped. |
-| `MRT_PACE_SPLIT`, `MRT_PACE_SPLIT_LABEL` | — | A path prefix counted and also shown on its own, and its label. |
-| `MRT_PACE_TARGET`, `MRT_PACE_GOAL_DATE`, `MRT_PACE_LABEL` | `50`, —, `files` | Weekly target, the date the plan promises, and the header's noun. |
-| `MRT_PACE_ABOUT` | — | What the count is for, shown in the "Left on main" hover card. Empty hides it. |
-| `MRT_PACE_HOLIDAYS` | — | Comma-separated `YYYY-MM-DD` days off: no daily target, and projections skip them. |
-| `MRT_PACE_DAILY_TARGET`, `MRT_PACE_WORK_HOURS` | weekly target ÷ 5, `9-17` | Files a working day, and the hours today's share is spread over. |
 | `MRT_LANE_PROJECTS` | — | Projects whose cards show a review-lane chip. |
 | `MRT_LANE_MAX_FILES`, `MRT_LANE_RISK_MAX`, `MRT_LANE_HUMAN_PATHS` | `7`, `45`, — | Auto-lane size, the risk score the bot approves at, and paths that always need a person (regex). |
+| `MRT_REVIEW_PLAN_PROJECTS` | — | Projects where the review bot's code review alone decides its approval and the risk score only decides auto-merge. |
 | `MRT_FLAKY_JOBS` | — | Regex of job names known to flake. |
 | `MRT_CHROMATIC_PROJECTS`, `MRT_CHROMATIC_STATUS` | —, `UI Tests,UI Review` | Projects checked for pending Chromatic commit statuses, and their names (comma-separated). |
-| `MRT_PROGRAM_FILE` | — | The plan file behind the Program tab and the strip's reminders. |
-| `MRT_AI_READY_LABEL`, `MRT_REPO_LABEL_PREFIX` | `ai-ready`, `repo:` | Labels a gap ticket needs before an agent can take it. |
-| `FOCUSED_EPIC_JQL_LABELS` | — | Labels whose tickets count as epic members alongside the epic's children. |
 | `MRT_STATE_FILE` | `data/state.json` | Where the board keeps its state; point a second (test) server elsewhere. |
 | `MRT_DEV_ROOT`, `MRT_GIT_AUTHOR`                              | `~/dev`, git email   | Where the Time tab looks for repos and which commits count as yours.                                   |
 | `MRT_PORT`                                                    | `4178`               | Server port.                                                                                           |
 
-The classification rules are `server/classify.mjs`, about 20 lines. If your team's flow
-differs (no AI reviewers, say), change the order there.
+The classification rules are `server/classify.mjs`. If your team's flow differs (no AI
+reviewers, say), change the order there.
 
 ## Sync behavior
 

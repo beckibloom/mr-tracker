@@ -13,7 +13,7 @@ const BOT_USERNAMES = new Set(
 );
 
 // Authors whose MRs you approve yourself (an agent that builds MRs for you). Their open MRs where
-// you are assignee or reviewer leave the columns for the Your review tray. Empty hides the tray.
+// you are assignee or reviewer show in the columns like your own, with review state attached.
 export const REVIEW_AUTHORS = new Set(
   (process.env.MRT_REVIEW_AUTHORS ?? '')
     .split(',')
@@ -109,7 +109,7 @@ export async function glAll(path, params = {}) {
 }
 
 /**
- * Latest non-outdated agent review comment, parsed. Clean means what /request-reviews requires:
+ * Latest non-outdated agent review comment, parsed. Clean means ready for a person's review:
  * verdict APPROVE, zero issues, no Recommendations items, and published on the head commit.
  */
 function parseAgentReview(discussions, headSha) {
@@ -128,6 +128,7 @@ function parseAgentReview(discussions, headSha) {
       reviewed: false,
       clean: false,
       issueCount: null,
+      blockingCount: null,
       recommendationCount: null,
       verdict: null,
       onHead: false,
@@ -138,6 +139,8 @@ function parseAgentReview(discussions, headSha) {
   const body = latest.body;
   const counts = body.match(/AI_REVIEW_COUNTS critical=(\d+) major=(\d+) minor=(\d+)/);
   const issueCount = counts ? Number(counts[1]) + Number(counts[2]) + Number(counts[3]) : null;
+  // Critical and major findings: on the review plan, the review bot withholds its approval only for these.
+  const blockingCount = counts ? Number(counts[1]) + Number(counts[2]) : null;
   const assessment = body.match(/\*\*Overall Assessment\*\*:?\s*([A-Za-z_ ]+)/);
   const verdict = assessment ? assessment[1].trim().toUpperCase() : null;
   const recs = body.match(/### Recommendations\s*([\s\S]*?)(?:\n---|\n### |$)/);
@@ -148,7 +151,35 @@ function parseAgentReview(discussions, headSha) {
   const onHead = Boolean(sha && headSha?.startsWith(sha));
   const clean =
     issueCount === 0 && verdict?.startsWith('APPROVE') === true && recommendationCount === 0 && onHead;
-  return { reviewed: true, clean, issueCount, recommendationCount, verdict, onHead, at: latest.created_at };
+  // tend answers every finding in the review note's own thread and marks the reply
+  // `<!-- WEIGHED sha=<head> -->` once each one is fixed or declined with evidence.
+  const thread = discussions.find((d) => (d.notes ?? []).some((n) => n.id === latest.id));
+  const weighed = Boolean(
+    onHead &&
+      (thread?.notes ?? []).some((n) => {
+        if (n.created_at < latest.created_at || isBot(n.author?.username ?? '')) return false;
+        const marked = n.body?.match(/<!-- WEIGHED sha=([0-9a-f]{7,40}) -->/);
+        return Boolean(marked && headSha?.startsWith(marked[1]));
+      }),
+  );
+  return { reviewed: true, clean, weighed, issueCount, blockingCount, recommendationCount, verdict, onHead, at: latest.created_at };
+}
+
+/**
+ * A Chromatic check that waits for a person, read from the open `chromatic-agent-triage` thread
+ * the CI bot posts when a build has visual changes. chromaticWait asks for it while other CI
+ * jobs still run, when the statuses alone can't tell whether the build has finished.
+ */
+function chromaticTriageWait(discussions) {
+  const open = discussions
+    .map((d) => d.notes ?? [])
+    .filter((notes) => notes[0]?.body?.includes('chromatic-agent-triage') && notes.some((n) => n.resolvable && !n.resolved));
+  if (open.length === 0) return null;
+  const newest = open.map((notes) => notes[0]).sort((a, b) => b.created_at.localeCompare(a.created_at))[0];
+  const changes = newest.body.match(/detected (\d+) visual change/)?.[1];
+  const description = changes ? `${changes} visual change(s) awaiting review` : 'visual changes awaiting review';
+  const check = { name: 'UI Tests', description, url: null, since: newest.created_at };
+  return { since: newest.created_at, checks: [check], url: null, description };
 }
 
 /**
@@ -162,8 +193,11 @@ function historyRiskyFiles(body) {
 }
 
 /**
- * The latest risk verdict a review bot posted (`<!-- AI_RISK_VERDICT verdict=… score=N
- * threshold=N -->`), or null. The score decides whether the bot can approve on its own.
+ * The latest risk verdict a review bot posted, or null. Two trailer shapes:
+ * - score-based: `<!-- AI_RISK_VERDICT verdict=… score=N threshold=N -->`. The score decides
+ *   whether the bot can approve on its own.
+ * - review plan: `<!-- AI_RISK_VERDICT verdict=safe|human-review mode=new -->`. No score; the
+ *   code review decides approval and the verdict decides only whether the MR may auto-merge.
  */
 function parseRisk(discussions) {
   let latest = null;
@@ -171,12 +205,16 @@ function parseRisk(discussions) {
     for (const n of d.notes ?? []) {
       const author = n.author?.username ?? '';
       if (!isBot(author) && !REVIEW_AUTHORS.has(author)) continue;
-      const m = n.body?.match(/AI_RISK_VERDICT verdict=([\w-]+) score=(\d+)(?: threshold=(\d+))?/);
-      if (m && (!latest || n.created_at > latest.at)) {
+      const trailer = n.body?.match(/AI_RISK_VERDICT [^>]*/)?.[0];
+      const verdict = trailer?.match(/verdict=([\w-]+)/)?.[1];
+      if (verdict && (!latest || n.created_at > latest.at)) {
+        const score = trailer.match(/score=(\d+)/)?.[1];
+        const threshold = trailer.match(/threshold=(\d+)/)?.[1];
         latest = {
-          verdict: m[1],
-          score: Number(m[2]),
-          threshold: m[3] ? Number(m[3]) : null,
+          verdict,
+          score: score ? Number(score) : null,
+          threshold: threshold ? Number(threshold) : null,
+          mode: trailer.match(/mode=([\w-]+)/)?.[1] ?? 'score',
           at: n.created_at,
           historyRisky: historyRiskyFiles(n.body),
         };
@@ -228,6 +266,12 @@ const csv = (v) =>
 const LANE_PROJECTS = new Set(csv(process.env.MRT_LANE_PROJECTS ?? ''));
 const LANE_MAX_FILES = Number(process.env.MRT_LANE_MAX_FILES ?? 7);
 export const LANE_RISK_MAX = Number(process.env.MRT_LANE_RISK_MAX ?? 45);
+// Projects on the review bot's review plan: its code review decides approval, the risk rules only
+// decide auto-merge. A `mode=new` trailer marks an MR as on the plan too; this list covers MRs the
+// bot hasn't scored yet.
+const REVIEW_PLAN_PROJECTS = new Set(
+  csv(process.env.MRT_REVIEW_PLAN_PROJECTS ?? ''),
+);
 // Paths that always need a person, whatever the size.
 const LANE_HUMAN_PATHS = process.env.MRT_LANE_HUMAN_PATHS ?? '';
 const LANE_HUMAN_RE = LANE_HUMAN_PATHS ? new RegExp(LANE_HUMAN_PATHS) : null;
@@ -407,23 +451,54 @@ async function laneInfo({ mr, detail, discussions, key, project }) {
       risk,
       ref: detail.target_branch ?? mr.target_branch ?? 'main',
     });
-    return { lane: 'agent', files: Number.parseInt(detail.changes_count, 10) || null, risk, secondHuman };
+    const reviewPlan = risk?.mode === 'new' || (!risk && REVIEW_PLAN_PROJECTS.has(project));
+    return {
+      lane: 'agent',
+      files: Number.parseInt(detail.changes_count, 10) || null,
+      risk,
+      secondHuman,
+      reviewPlan,
+      autoMergeEligible: reviewPlan && risk ? risk.verdict === 'safe' : null,
+    };
   }
   if (!LANE_PROJECTS.has(project)) return null;
   const paths = await changedPaths(mr.project_id, mr.iid, key, sha).catch(() => null);
   const files = paths?.length ?? (Number.parseInt(detail.changes_count, 10) || null);
   const humanPaths = (paths ?? []).filter((p) => LANE_HUMAN_RE?.test(p));
   const risk = parseRisk(discussions);
+  if (risk?.mode === 'new' || (!risk && REVIEW_PLAN_PROJECTS.has(project))) {
+    // Review plan: a clean code review gets the review bot's approval at any size. Only the second-human
+    // paths still go to a person; the verdict says whether the MR may merge by itself.
+    const secondHuman = await secondHumanInfo({
+      project,
+      paths: paths ?? [],
+      risk,
+      ref: detail.target_branch ?? mr.target_branch ?? 'main',
+    });
+    return {
+      lane: secondHuman ? 'human' : 'auto',
+      reviewPlan: true,
+      predicted: !risk,
+      files,
+      maxFiles: LANE_MAX_FILES,
+      humanPaths: (secondHuman?.reasons ?? []).flatMap((r) => r.paths).slice(0, 5),
+      risk,
+      secondHuman,
+      autoApprovable: !secondHuman,
+      autoMergeEligible: risk ? risk.verdict === 'safe' : null,
+      warn: null,
+    };
+  }
   // Before the bot scores the MR, size and paths predict its lane; after, its score decides.
   const fits = files != null && files <= LANE_MAX_FILES && humanPaths.length === 0;
-  const autoByRisk = risk ? risk.score <= LANE_RISK_MAX : null;
+  const autoByRisk = risk?.score != null ? risk.score <= LANE_RISK_MAX : null;
   const lane = (autoByRisk ?? fits) ? 'auto' : 'human';
   let warn = null;
   const nearlyFits = files != null && files > LANE_MAX_FILES && files <= LANE_MAX_FILES * 2;
   if (lane === 'human' && nearlyFits && humanPaths.length === 0) {
     // Splitting it would likely move it to the auto lane. Far bigger MRs are human by design.
     warn = `${files} files · split to ≤ ${LANE_MAX_FILES}?`;
-  } else if (risk && !autoByRisk && files != null && files <= LANE_MAX_FILES) {
+  } else if (risk?.score != null && !autoByRisk && files != null && files <= LANE_MAX_FILES) {
     warn = files > 2 ? `risk ${risk.score} · split?` : `risk ${risk.score} · needs a person`;
   }
   return {
@@ -481,7 +556,7 @@ async function failedJobs(projectId, pipelineId) {
  * The Chromatic checks on the head that wait for a person, or null. `checks` lists each pending
  * one (UI Tests, UI Review) with its link; `since` is the oldest.
  */
-async function chromaticWait(projectId, sha, pipelineId) {
+async function chromaticWait(projectId, sha, pipelineId, discussions = []) {
   if (!sha || CHROMATIC_STATUSES.length === 0) return null;
   const statuses = await gl(`/projects/${projectId}/repository/commits/${sha}/statuses`, {
     per_page: 100,
@@ -493,7 +568,8 @@ async function chromaticWait(projectId, sha, pipelineId) {
   const ciActive = statuses.some(
     (s) => !isChromatic(s) && ACTIVE_STATUSES.has(s.status) && (!pipelineId || s.pipeline_id === pipelineId),
   );
-  if (ciActive) return null;
+  // The triage bot posts only once the build has finished, so its open thread means the changes wait now.
+  if (ciActive) return chromaticTriageWait(discussions);
   const checks = waiting
     .map((s) => ({ name: s.name, description: s.description ?? null, url: s.target_url ?? null, since: s.created_at }))
     .sort((a, b) => CHROMATIC_STATUSES.indexOf(a.name) - CHROMATIC_STATUSES.indexOf(b.name));
@@ -577,15 +653,24 @@ function feedbackOutAt(discussions, username, author, pushedAt, byReviewAuthor) 
 }
 
 /** Whether an MR belongs in the Your review tray (see fetchOpenCards). */
-function forYourReview({ mr, detail, username, reviewTray }) {
+function forYourReview({ mr, detail, username, reviewTray, unassigned = false }) {
   const author = mr.author?.username;
   if (author === username) return false;
   const has = (users) => (users ?? []).some((u) => u.username === username);
-  if (REVIEW_AUTHORS.has(author)) return has(detail.assignees) || has(detail.reviewers);
+  if (REVIEW_AUTHORS.has(author)) return unassigned || has(detail.assignees) || has(detail.reviewers);
   return reviewTray && has(detail.reviewers);
 }
 
 /** Unresolved threads STARTED by a human reviewer (not a bot, not the MR author). */
+/** Unresolved threads of any starter, except the Chromatic triage bot's (that one is a Chromatic step, not feedback). */
+function countUnresolvedThreads(discussions) {
+  return discussions.filter((d) => {
+    const starter = (d.notes ?? [])[0];
+    if (!starter?.resolvable || starter.body?.includes('chromatic-agent-triage')) return false;
+    return !(d.notes ?? []).every((n) => !n.resolvable || n.resolved);
+  }).length;
+}
+
 function countUnresolvedHumanThreads(discussions, authorUsername) {
   return discussions.filter((d) => {
     const starter = (d.notes ?? [])[0];
@@ -608,6 +693,25 @@ function unresolvedThreadStarters(discussions, exclude) {
     const username = starter.author?.username ?? '';
     return !username || isBot(username) || exclude.includes(username) ? [] : [username];
   });
+}
+
+/**
+ * Your hold threads: unresolved threads you started that set a condition for merging ("Wait for
+ * design sign-off…", "Hold until…"), newest first. Replies tend posts for you end with
+ * `_Posted by Claude_` and are not holds. tend resolves a hold once its condition is met.
+ */
+function holdThreads(discussions, you) {
+  if (!you) return [];
+  return discussions
+    .flatMap((d) => {
+      const starter = (d.notes ?? [])[0];
+      if (!starter?.resolvable || starter.system || starter.author?.username !== you) return [];
+      if ((d.notes ?? []).every((n) => !n.resolvable || n.resolved)) return [];
+      const body = (starter.body ?? '').trim();
+      if (!/^(wait|hold)\b/i.test(body) || /_Posted by Claude_\s*$/.test(body)) return [];
+      return [{ text: body.split('\n')[0].slice(0, 200), at: starter.created_at }];
+    })
+    .sort((a, b) => (a.at < b.at ? 1 : -1));
 }
 
 /** Maps a pipeline to a card health color: red | yellow | green | running | none. */
@@ -647,24 +751,8 @@ async function laterBranchHealth(projectId, mergePipeline, branchPipelines, heal
   return health;
 }
 
-import { extractJiraKeys, getEpicMembers, jiraUrl, resolveEpicByJira } from './jira.mjs';
+import { extractJiraKeys, hasJiraWrite, jiraUrl, searchIssues } from './jira.mjs';
 import { findReviewNotes, noteVerdict } from './review-notes.mjs';
-
-// Branch-name shapes used by Epic wave work, for MRs that carry no ticket key.
-// Branch-name patterns that mark an MR as part of the epic; empty disables.
-const EPIC_BRANCH_RE = process.env.FOCUSED_EPIC_BRANCH_PATTERNS
-  ? new RegExp(process.env.FOCUSED_EPIC_BRANCH_PATTERNS, 'i')
-  : /(?!)/;
-
-/** Second-pass Epic detection through the Jira graph for cards the direct
- * membership check missed (moved keys, parents, labels, issue links). */
-async function withJiraEpicResolution(card, epicMembers) {
-  if (card.epic || card.jiraKeys.length === 0) return card;
-  for (const key of card.jiraKeys) {
-    if (await resolveEpicByJira(key, epicMembers)) return { ...card, epic: true };
-  }
-  return card;
-}
 
 function projectPath(mr) {
   // references.full looks like "group/project!123"
@@ -702,7 +790,7 @@ function extractMentionRefs(mr) {
   return refs;
 }
 
-function baseCard(mr, epicMembers) {
+function baseCard(mr) {
   const { primary, all } = extractJiraKeys(mr);
   return {
     mentionRefs: extractMentionRefs(mr),
@@ -711,9 +799,6 @@ function baseCard(mr, epicMembers) {
     jiraKey: primary,
     jiraKeys: all,
     jiraUrl: primary ? jiraUrl(primary) : null,
-    epic:
-      epicMembers.size > 0 &&
-      (all.some((key) => epicMembers.has(key)) || EPIC_BRANCH_RE.test(mr.source_branch ?? '')),
     project: projectPath(mr),
     iid: mr.iid,
     branch: mr.source_branch ?? null,
@@ -729,6 +814,23 @@ function baseCard(mr, epicMembers) {
 }
 
 /**
+ * Whether your one approval would meet every approval rule still unmet. GitLab's
+ * `user_can_approve` only says you may approve; a code-owner rule counts your approval only when
+ * you are on its list (a test suite's paths, for one). A rule with no list takes any member.
+ * Null when the approval state couldn't be read.
+ */
+function yourApprovalSuffices(approvalState, username) {
+  const rules = approvalState?.rules;
+  if (!Array.isArray(rules) || !username) return null;
+  return rules.every((rule) => {
+    if (rule.approved || !(rule.approvals_required > 0)) return true;
+    if (rule.approvals_required - (rule.approved_by?.length ?? 0) > 1) return false;
+    const eligible = rule.eligible_approvers ?? [];
+    return eligible.length === 0 || eligible.some((u) => u.username === username);
+  });
+}
+
+/**
  * `reviewTray`: the Your review tray is on, so other people's MRs where you are a reviewer are
  * fetched for it. Off, only a review author's MRs come in, and they show in the columns.
  */
@@ -736,91 +838,160 @@ export async function fetchOpenCards({ reviewTray = false } = {}) {
   // GitLab only recomputes has_conflicts when asked; without this it stays stale for days.
   const openParams = { state: 'opened', with_merge_status_recheck: true };
   const username = reviewTray || REVIEW_AUTHORS.size > 0 ? (await me()).username : null;
-  const [mine, forReview, epicMembers] = await Promise.all([
+  const [mine, forReview] = await Promise.all([
     listMyMergeRequests(openParams),
     username ? listReviewMergeRequests(openParams, username, { others: reviewTray }) : [],
-    getEpicMembers(),
   ]);
   const open = new Map(mine.map((mr) => [`${mr.project_id}!${mr.iid}`, mr]));
   for (const mr of forReview) open.set(`${mr.project_id}!${mr.iid}`, mr);
   const reviewNotes = username ? findReviewNotes() : new Map();
-  const cards = await Promise.all(
-    [...open.values()].map(async (mr) => {
-      const pid = mr.project_id;
-      const [detail, approvals, discussions, blocks] = await Promise.all([
-        gl(`/projects/${pid}/merge_requests/${mr.iid}`),
-        gl(`/projects/${pid}/merge_requests/${mr.iid}/approvals`),
-        glAll(`/projects/${pid}/merge_requests/${mr.iid}/discussions`),
-        gl(`/projects/${pid}/merge_requests/${mr.iid}/blocks`).catch(() => []),
-      ]);
-      const pipeline = await pipelineHealth(pid, detail.head_pipeline);
-      const required = approvals.approvals_required ?? 0;
-      const base = baseCard(mr, epicMembers);
-      const inMergeTrain = Boolean(detail.merge_when_pipeline_succeeds || detail.auto_merge_enabled);
-      const [lane, failed, chromatic] = await Promise.all([
-        laneInfo({ mr, detail, discussions, key: base.key, project: base.project }).catch(() => null),
-        pipeline.color === 'red' && detail.head_pipeline
-          ? failedJobs(pid, detail.head_pipeline.id).catch(() => null)
+  const unassigned = new Set();
+  if (username) {
+    for (const mr of await reviewAuthorMrsOnYourTickets(openParams)) {
+      const id = `${mr.project_id}!${mr.iid}`;
+      if (!open.has(id)) {
+        open.set(id, mr);
+        unassigned.add(id);
+      }
+    }
+  }
+  const build = async (mr) => {
+    const pid = mr.project_id;
+    const [detail, approvals, discussions, blocks] = await Promise.all([
+      gl(`/projects/${pid}/merge_requests/${mr.iid}`),
+      gl(`/projects/${pid}/merge_requests/${mr.iid}/approvals`),
+      glAll(`/projects/${pid}/merge_requests/${mr.iid}/discussions`),
+      gl(`/projects/${pid}/merge_requests/${mr.iid}/blocks`).catch(() => []),
+    ]);
+    // Only a review author's MR still short of approvals asks whose approval would count.
+    const approvalState =
+      username && REVIEW_AUTHORS.has(mr.author?.username) && approvals.approvals_left > 0
+        ? await gl(`/projects/${pid}/merge_requests/${mr.iid}/approval_state`).catch(() => null)
+        : null;
+    const pipeline = await pipelineHealth(pid, detail.head_pipeline);
+    const required = approvals.approvals_required ?? 0;
+    const base = baseCard(mr);
+    const inMergeTrain = Boolean(detail.merge_when_pipeline_succeeds || detail.auto_merge_enabled);
+    const [lane, failed, chromatic] = await Promise.all([
+      laneInfo({ mr, detail, discussions, key: base.key, project: base.project }).catch(() => null),
+      pipeline.color === 'red' && detail.head_pipeline
+        ? failedJobs(pid, detail.head_pipeline.id).catch(() => null)
+        : null,
+      CHROMATIC_PROJECTS.has(base.project)
+        ? chromaticWait(pid, detail.head_pipeline?.sha ?? detail.sha, detail.head_pipeline?.id, discussions)
+        : null,
+    ]);
+    return {
+      ...base,
+      lane,
+      failedJobs: failed,
+      chromatic,
+      trainDrop: trainDrop(discussions, inMergeTrain),
+      // Newest "requested review from" note: when the MR went to people.
+      reviewRequestedAt: latestSystemNote(discussions, (n) => /^requested review from/i.test(n.body ?? '')),
+      headSha: detail.sha ?? mr.sha ?? null,
+      // A pipeline held only by Chromatic says so instead of "running".
+      pipeline: chromatic && pipeline.color === 'running' ? { ...pipeline, status: 'waiting on Chromatic' } : pipeline,
+      agentReview: parseAgentReview(discussions, detail.sha ?? mr.sha),
+      unresolvedHumanThreads: countUnresolvedHumanThreads(discussions, mr.author?.username),
+      unresolvedThreads: countUnresolvedThreads(discussions),
+      otherThreadStarters: unresolvedThreadStarters(discussions, [mr.author?.username, username]),
+      holds: holdThreads(discussions, username ?? mr.author?.username),
+      reviewerCount: (detail.reviewers ?? []).filter((r) => !isBot(r.username ?? '')).length,
+      approvalsMet:
+        required > 0
+          ? approvals.approvals_left === 0
+          : (approvals.approved_by?.length ?? 0) > 0,
+      // GitLab's own answer for the token's user. False when GitLab bars you, e.g. as a committer.
+      youCanApprove: approvals.user_can_approve !== false,
+      yourApprovalSuffices: approvalState ? yourApprovalSuffices(approvalState, username) : null,
+      hasConflicts: Boolean(detail.has_conflicts) || detail.detailed_merge_status === 'conflict',
+      // GitLab's own verdict on merging now: 'mergeable', 'not_approved', 'discussions_not_resolved'…
+      mergeStatus: detail.detailed_merge_status ?? null,
+      reapprovalFrom: resetApprovers(discussions, approvals.approved_by),
+      // GitLab "Merge request dependencies": MRs that must merge before this one.
+      gitlabBlockers: blocks
+        .map((b) => b.blocking_merge_request)
+        .filter(Boolean)
+        .map((b) => {
+          const [project] = (b.references?.full ?? '').split('!');
+          return {
+            key: `${project}!${b.iid}`,
+            project,
+            projectId: b.project_id,
+            iid: b.iid,
+            author: b.author?.username ?? null,
+            title: b.title,
+            webUrl: b.web_url,
+            state: b.state,
+          };
+        }),
+      inMergeTrain,
+      // A review author's MR that reached the board without you as assignee or reviewer.
+      unassigned: unassigned.has(`${pid}!${mr.iid}`),
+      // Set for a review author's MR where you are assignee or reviewer, and (with the tray on)
+      // for anyone else's MR where you are a reviewer.
+      yourReview:
+        username &&
+        forYourReview({ mr, detail, username, reviewTray, unassigned: unassigned.has(`${pid}!${mr.iid}`) })
+          ? yourReviewState({ mr, detail, approvals, discussions, username, reviewNotes })
           : null,
-        CHROMATIC_PROJECTS.has(base.project) ? chromaticWait(pid, detail.sha, detail.head_pipeline?.id) : null,
-      ]);
-      return {
-        ...base,
-        lane,
-        failedJobs: failed,
-        chromatic,
-        trainDrop: trainDrop(discussions, inMergeTrain),
-        // Newest "requested review from" note: when the MR went to people.
-        reviewRequestedAt: latestSystemNote(discussions, (n) => /^requested review from/i.test(n.body ?? '')),
-        headSha: detail.sha ?? mr.sha ?? null,
-        // A pipeline held only by Chromatic says so instead of "running".
-        pipeline: chromatic && pipeline.color === 'running' ? { ...pipeline, status: 'waiting on Chromatic' } : pipeline,
-        agentReview: parseAgentReview(discussions, detail.sha ?? mr.sha),
-        unresolvedHumanThreads: countUnresolvedHumanThreads(discussions, mr.author?.username),
-        otherThreadStarters: unresolvedThreadStarters(discussions, [mr.author?.username, username]),
-        reviewerCount: (detail.reviewers ?? []).filter((r) => !isBot(r.username ?? '')).length,
-        approvalsMet:
-          required > 0
-            ? approvals.approvals_left === 0
-            : (approvals.approved_by?.length ?? 0) > 0,
-        hasConflicts: Boolean(detail.has_conflicts) || detail.detailed_merge_status === 'conflict',
-        // GitLab's own verdict on merging now: 'mergeable', 'not_approved', 'discussions_not_resolved'…
-        mergeStatus: detail.detailed_merge_status ?? null,
-        reapprovalFrom: resetApprovers(discussions, approvals.approved_by),
-        // GitLab "Merge request dependencies": MRs that must merge before this one.
-        gitlabBlockers: blocks
-          .map((b) => b.blocking_merge_request)
-          .filter(Boolean)
-          .map((b) => {
-            const [project] = (b.references?.full ?? '').split('!');
-            return {
-              key: `${project}!${b.iid}`,
-              project,
-              iid: b.iid,
-              title: b.title,
-              webUrl: b.web_url,
-              state: b.state,
-            };
-          }),
-        inMergeTrain,
-        // Set for a review author's MR where you are assignee or reviewer, and (with the tray on)
-        // for anyone else's MR where you are a reviewer.
-        yourReview:
-          username && forYourReview({ mr, detail, username, reviewTray })
-            ? yourReviewState({ mr, detail, approvals, discussions, username, reviewNotes })
-            : null,
-      };
-    }),
-  );
-  return Promise.all(cards.map((c) => withJiraEpicResolution(c, epicMembers)));
+    };
+  };
+  const cards = await Promise.all([...open.values()].map(build));
+  // A review author's open MR that a tracked card depends on is yours too, even unassigned. Its
+  // own blockers can pull in more, so repeat a few levels down the chain.
+  for (let depth = 0; username && depth < 3; depth++) {
+    const missing = new Map();
+    for (const card of cards) {
+      for (const b of card.gitlabBlockers) {
+        const id = `${b.projectId}!${b.iid}`;
+        if (b.state === 'opened' && REVIEW_AUTHORS.has(b.author) && !open.has(id)) missing.set(id, b);
+      }
+    }
+    if (missing.size === 0) break;
+    const added = await Promise.all(
+      [...missing].map(async ([id, b]) => {
+        const mr = await gl(`/projects/${b.projectId}/merge_requests/${b.iid}`);
+        open.set(id, mr);
+        unassigned.add(id);
+        return build(mr);
+      }),
+    );
+    cards.push(...added);
+  }
+  return cards;
+}
+
+// Open Jira tickets you hold, plus ones closed in the last two weeks (an MR can outlive its ticket).
+const YOUR_TICKETS_JQL = 'assignee = currentUser() AND (statusCategory != Done OR updated >= -14d)';
+
+/**
+ * A review author's open MRs whose title or branch names a Jira ticket assigned to you, so an MR
+ * it opened without assigning you still shows. Needs Jira credentials; [] without them.
+ */
+async function reviewAuthorMrsOnYourTickets(params) {
+  if (!hasJiraWrite() || REVIEW_AUTHORS.size === 0) return [];
+  try {
+    const [issues, ...batches] = await Promise.all([
+      searchIssues(YOUR_TICKETS_JQL, ['key']),
+      ...[...REVIEW_AUTHORS].map((author) =>
+        glAll('/merge_requests', { ...params, scope: 'all', author_username: author }),
+      ),
+    ]);
+    const yours = new Set(issues.map((i) => i.key));
+    // Title and branch only: a description often cites tickets the MR doesn't belong to.
+    return batches
+      .flat()
+      .filter((mr) => extractJiraKeys({ title: mr.title, source_branch: mr.source_branch }).all.some((k) => yours.has(k)));
+  } catch {
+    return [];
+  }
 }
 
 export async function fetchMergedCards() {
   const since = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
-  const [merged, epicMembers] = await Promise.all([
-    listMyMergeRequests({ state: 'merged', updated_after: since }),
-    getEpicMembers(),
-  ]);
+  const merged = await listMyMergeRequests({ state: 'merged', updated_after: since });
   const recent = merged.filter((mr) => mr.merged_at && mr.merged_at >= since);
   const branchPipelines = new Map();
   const pipelinesOn = (pid, ref) => {
@@ -847,8 +1018,8 @@ export async function fetchMergedCards() {
           );
         }
       }
-      return { ...baseCard(mr, epicMembers), pipeline: postMergePipeline, postMerge: true };
+      return { ...baseCard(mr), pipeline: postMergePipeline, postMerge: true };
     }),
   );
-  return Promise.all(cards.map((c) => withJiraEpicResolution(c, epicMembers)));
+  return cards;
 }
