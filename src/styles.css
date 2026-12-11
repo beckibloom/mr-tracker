@@ -2495,6 +2495,79 @@ a.review-note:hover {
   font-weight: 600;
 }
 
+/* Focus: click a goal to narrow Your move and the MRs tab to its MRs */
+.goals-list--focusable .goal-row > * { cursor: pointer; }
+
+.goal-n-btn {
+  justify-self: end;
+  min-width: 1.25rem;
+  padding: 0 0.25rem;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  background: none;
+  font: inherit;
+  font-family: var(--gl-font-mono);
+  font-weight: 700;
+  color: var(--epic-accent);
+  text-align: center;
+}
+
+.goal-n-btn:hover { border-color: var(--epic-accent); }
+.goal-n-btn:focus-visible { outline: 2px solid var(--col-ready); outline-offset: 1px; }
+
+.goal-row--focus .goal-n-btn {
+  background: var(--epic-accent);
+  border-color: var(--epic-accent);
+  color: var(--surface);
+}
+
+.goal-row--focus .goal-title { color: var(--epic-accent); }
+
+.goals-list--focused .goal-row:not(.goal-row--focus) > * { opacity: 0.45; }
+.goals-list--focused .goal-row:not(.goal-row--focus):hover > * { opacity: 0.8; }
+
+.goals-unfocus { margin-left: auto; }
+
+.goal-focus-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  max-width: 28rem;
+  padding: 0.125rem 0.25rem 0.125rem 0.5rem;
+  border: 1px solid var(--epic-accent);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 0.75rem;
+}
+
+.goal-focus-label {
+  font-weight: 700;
+  color: var(--epic-accent);
+  white-space: nowrap;
+}
+
+.goal-focus-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.goal-focus-clear {
+  padding: 0 0.25rem;
+  border: none;
+  border-radius: 50%;
+  background: none;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 0.875rem;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.goal-focus-clear:hover { background: var(--btn-hover); color: var(--text); }
+
 .goal-status {
   justify-self: start;
   font-size: 0.6875rem;

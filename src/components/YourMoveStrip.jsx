@@ -160,6 +160,7 @@ const YourMoveStrip = ({
   onLaunchSkill,
   reminders = [],
   section = false,
+  emptyText = 'Nothing waiting on you',
 }) => {
   const [readyOpen, setReadyOpen] = useState(false);
   const [parkedOpen, setParkedOpen] = useState(false);
@@ -317,7 +318,7 @@ const YourMoveStrip = ({
       </div>
       <ColorKey />
       {all.length === 0 ? (
-        <p className="yourmove-empty">Nothing waiting on you</p>
+        <p className="yourmove-empty">{emptyText}</p>
       ) : (
         <ul className="yourmove-list">{all}</ul>
       )}

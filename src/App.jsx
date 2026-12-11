@@ -42,6 +42,8 @@ const App = () => {
   const [launcherActions, setLauncherActions] = useState([]);
   const [query, setQuery] = useState('');
   const [notice, setNotice] = useState(null);
+  // The sprint goal the board is focused on ({ n, title }), or null for every MR.
+  const [focusGoal, setFocusGoal] = useState(null);
   const boardRef = useRef(null);
   useWheelToHorizontal(boardRef, [view, Boolean(board)]);
 
@@ -308,9 +310,15 @@ const App = () => {
     () => (hoverKey && chainOf.has(hoverKey) ? new Set(chains[chainOf.get(hoverKey)]) : null),
     [hoverKey, chains, chainOf],
   );
+  // Focusing a goal narrows the MR lists to that goal's MRs; links and chains still see every card.
+  const focusN = focusGoal?.n ?? null;
+  const focused = useMemo(
+    () => (focusN == null ? cards : cards.filter((c) => c.goal === focusN)),
+    [cards, focusN],
+  );
   const searchHits = useMemo(
-    () => matchCards(cards, query),
-    [cards, query],
+    () => matchCards(focused, query),
+    [focused, query],
   );
   const searchSet = useMemo(() => (searchHits ? new Set(searchHits) : null), [searchHits]);
 
@@ -327,7 +335,7 @@ const App = () => {
   };
 
   const TRAY_COLUMNS = new Set(['merged', 'review']);
-  const kanban = board.cards.filter((c) => !TRAY_COLUMNS.has(c.column));
+  const kanban = focused.filter((c) => !TRAY_COLUMNS.has(c.column));
   const unblocks = unblockCounts(kanban, linkIndex);
   const cardByKey = new Map(cards.map((c) => [c.key, c]));
 
@@ -380,6 +388,8 @@ const App = () => {
   const reveal = (key) => {
     track('yourmove:reveal');
     const card = cardByKey.get(key);
+    // A card outside the focused goal would be filtered out of the board, so show every goal.
+    if (focusN != null && card?.goal !== focusN) setFocusGoal(null);
     const id = card && foldIdOf(card, folds);
     if (id) setOpenFolds((prev) => new Set(prev).add(id));
     // Rows on the dashboard point at cards on the Board tab.
@@ -419,10 +429,10 @@ const App = () => {
         String(a.yourReview.since ?? '').localeCompare(String(b.yourReview.since ?? '')) ||
         sortCards(a, b),
     );
-  const merged = board.cards.filter((c) => c.column === 'merged').sort(sortCards);
+  const merged = focused.filter((c) => c.column === 'merged').sort(sortCards);
   // The dashboard search walks Your move, then Your review; an MR in both counts once.
   const dashboardKeys = [
-    ...(hidden.has('yourmove') ? [] : yourMoveKeys(cards)),
+    ...(hidden.has('yourmove') ? [] : yourMoveKeys(focused)),
     ...(board.reviewTray && !hidden.has('review') ? forReview.map((c) => c.key) : []),
   ];
   const dashboardHits = searchSet && [...new Set(dashboardKeys)].filter((k) => searchSet.has(k));
@@ -513,8 +523,25 @@ const App = () => {
             </button>
           </div>
         </div>
-        {view === 'board' && ['search', 'sort', 'yourmove'].some((f) => !hidden.has(f)) && (
+        {view === 'board' && (focusGoal || ['search', 'sort', 'yourmove'].some((f) => !hidden.has(f))) && (
           <div className="topbar-tools">
+            {focusGoal && (
+              <span className="goal-focus-chip" title={`Showing only MRs for goal ${focusGoal.n}: ${focusGoal.title}`}>
+                <span className="goal-focus-label">Goal {focusGoal.n}</span>
+                <span className="goal-focus-title">{focusGoal.title}</span>
+                <button
+                  type="button"
+                  className="goal-focus-clear"
+                  aria-label="Show MRs for every goal"
+                  onClick={() => {
+                    track('goals:unfocus');
+                    setFocusGoal(null);
+                  }}
+                >
+                  ×
+                </button>
+              </span>
+            )}
             {!hidden.has('search') && <SearchBox query={query} onChange={searchFor} hits={searchHits} />}
             {!hidden.has('sort') && (
               <label className="sort-control">
@@ -550,14 +577,15 @@ const App = () => {
         <div className="dashboard">
           {board.goals && (
             <div className="dash-banner">
-              <GoalsBar onReveal={reveal} />
+              <GoalsBar onReveal={reveal} focus={focusN} onFocus={setFocusGoal} />
             </div>
           )}
           {!hidden.has('yourmove') && (
             <div className="dash-section">
               <YourMoveStrip
                 section
-                cards={cards}
+                cards={focused}
+                emptyText={focusGoal ? `Nothing for goal ${focusGoal.n} waits on you` : undefined}
                 onReveal={reveal}
                 requestReviews={requestReviews}
                 getMore={getMore}

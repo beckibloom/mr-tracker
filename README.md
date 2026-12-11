@@ -236,6 +236,10 @@ Status: confirmed 2026-12-08
   `GOAL n` badge and border. "Goal first" sorts by goal order.
 - **Next** is the goal's first MR waiting on you; failing that, its first ticket on hold; failing
   that, its first ticket not started. Clicking an MR ref opens it on the MRs tab.
+- **Focus:** click a goal (its number or anywhere on its row) to narrow Your move, the MRs tab and
+  the merged tray to that goal's MRs. The other goals dim, and the MRs tab shows a `Goal n` chip;
+  click the goal again, "Show all goals", or the chip's × to see every MR. The Your review tray
+  stays whole, since other people's MRs rarely carry your goals' tickets.
 - **No goal** lists open sprint tickets that match no goal, so you can give them one or move them out.
 - The header shows the sprint's name, its last day and the workdays left (weekends and
   `MRT_HOLIDAYS` skipped). A `Status:` line containing "draft" shows a reminder to confirm the goals.

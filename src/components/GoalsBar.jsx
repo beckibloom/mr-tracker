@@ -107,8 +107,9 @@ const Next = ({ next, onReveal, readOnly }) => {
  * The Goals strip: your sprint goals in priority order, each with its Jira progress, the review
  * load, whose move its open MRs wait on, and the one next move (README "Goals strip").
  * `src` and `readOnly` serve the published snapshot (README "Share a read-only snapshot").
+ * With `onFocus`, clicking a goal focuses the board on its MRs; `focus` is the focused goal's number.
  */
-const GoalsBar = ({ src = '/api/goals', readOnly = false, onReveal = null }) => {
+const GoalsBar = ({ src = '/api/goals', readOnly = false, onReveal = null, focus = null, onFocus = null }) => {
   const [data, setData] = useState(null);
 
   useEffect(() => {
@@ -132,6 +133,16 @@ const GoalsBar = ({ src = '/api/goals', readOnly = false, onReveal = null }) => 
   const { sprint, goals = [], noGoal = [], fileStatus, error } = data;
   const openNoGoal = noGoal.filter((t) => !t.done);
   const draft = /draft/i.test(fileStatus ?? '');
+  const focusable = Boolean(onFocus) && !readOnly;
+  const toggleFocus = (g) => {
+    track(focus === g.n ? 'goals:unfocus' : 'goals:focus');
+    onFocus(focus === g.n ? null : { n: g.n, title: g.title });
+  };
+  // The whole row toggles focus, except its own links and buttons, which keep their jobs.
+  const onRowClick = (g) => (e) => {
+    if (e.target.closest('a, button')) return;
+    toggleFocus(g);
+  };
 
   return (
     <section className="goals" aria-label="Sprint goals">
@@ -149,14 +160,35 @@ const GoalsBar = ({ src = '/api/goals', readOnly = false, onReveal = null }) => 
           </span>
         )}
         {error && <span className="goals-error">⚠ {error}</span>}
+        {focusable && focus != null && (
+          <button type="button" className="btn btn--small goals-unfocus" onClick={() => onFocus(null)}>
+            Show all goals
+          </button>
+        )}
       </div>
       {goals.length === 0 && !error && (
         <span className="goals-muted">No goals yet. Add them to your goals file.</span>
       )}
-      <ol className="goals-list">
+      <ol className={`goals-list${focusable ? ' goals-list--focusable' : ''}${focus != null ? ' goals-list--focused' : ''}`}>
         {goals.map((g) => (
-          <li key={g.n} className="goal-row">
-            <span className="goal-n">{g.n}</span>
+          <li
+            key={g.n}
+            className={`goal-row${focus === g.n ? ' goal-row--focus' : ''}`}
+            onClick={focusable ? onRowClick(g) : undefined}
+          >
+            {focusable ? (
+              <button
+                type="button"
+                className="goal-n goal-n-btn"
+                aria-pressed={focus === g.n}
+                title={focus === g.n ? 'Show MRs for every goal' : `Show only goal ${g.n}'s MRs`}
+                onClick={() => toggleFocus(g)}
+              >
+                {g.n}
+              </button>
+            ) : (
+              <span className="goal-n">{g.n}</span>
+            )}
             <Clip
               className="goal-title"
               always={Boolean(g.doneWhen)}
